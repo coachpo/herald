@@ -4,11 +4,9 @@ updates:
     directory: /
     schedule:
       interval: weekly
-  - package-ecosystem: uv
-    directory: /backend
-    schedule:
-      interval: weekly
   - package-ecosystem: npm
-    directory: /frontend
+    directories:
+      - /frontend
+      - /worker
     schedule:
       interval: weekly

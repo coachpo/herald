@@ -1,4 +1,4 @@
-import type { Delivery, Message } from "./types";
+import type { Delivery, DeliveryCounts } from "./types";
 
 export function dateTime(value: string | null): string {
   return value
@@ -21,20 +21,15 @@ export const deliveryLabels: Record<Delivery["status"], string> = {
   failed: "Failed",
 };
 
-export function deliverySummary(message: Message) {
-  const total = message.deliveries.length;
-  const sent = message.deliveries.filter(
-    (delivery) => delivery.status === "sent",
-  ).length;
-  const failed = message.deliveries.filter(
-    (delivery) => delivery.status === "failed",
-  ).length;
-  const sending = message.deliveries.some(
-    (delivery) => delivery.status === "sending",
-  );
-  const retry = message.deliveries.some(
-    (delivery) => delivery.status === "retry",
-  );
+export function countDeliveries(deliveries: readonly Delivery[]): DeliveryCounts {
+  const counts = { pending: 0, sending: 0, retry: 0, sent: 0, failed: 0 };
+  for (const delivery of deliveries) counts[delivery.status]++;
+  return counts;
+}
+
+export function deliverySummary(counts: DeliveryCounts) {
+  const { sent, failed, sending, retry } = counts;
+  const total = sent + failed + sending + retry + counts.pending;
   return {
     total,
     sent,

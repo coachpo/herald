@@ -1,0 +1,81 @@
+import { d1 } from "./d1.ts";
+import { deliveryView, deliveryViewColumns, type DeliveryRow } from "./delivery-store.ts";
+import { ApiError } from "./errors.ts";
+import { encodeCursor, previewLength, type HistoryCursor } from "./message-page.ts";
+
+type MessageRow = { id: string; title: string; body: string; priority: number; received_at: number };
+type DecisionRow = { routing_decision_json: string };
+type RoutingDecision = {
+  mode: "explicit" | "rules" | "defaults";
+  rules_revision: number | null;
+  matched_rule_ids: string[];
+};
+type Counts = Record<DeliveryRow["status"], number>;
+type SummaryRow = Omit<MessageRow, "title" | "body"> & Counts & { title_preview: string; body_preview: string };
+
+function receivedAt(seconds: number): string {
+  return new Date(seconds * 1000).toISOString();
+}
+
+function decisionView(record: DecisionRow): RoutingDecision {
+  const { mode, rules_revision, matched_rule_ids } = JSON.parse(record.routing_decision_json) as RoutingDecision;
+  return { mode, rules_revision, matched_rule_ids };
+}
+
+export class MessageHistory {
+  constructor(private readonly db: D1Database) {}
+
+  async list(limit: number, before?: HistoryCursor) {
+    const { results } = await d1(() => this.db.prepare(`
+      WITH page AS (
+        SELECT id, received_at, priority,
+               substr(title, 1, ${previewLength}) AS title_preview,
+               substr(body, 1, ${previewLength}) AS body_preview
+        FROM messages
+        ${before ? "WHERE (received_at, id) < (?2, ?3)" : ""}
+        ORDER BY received_at DESC, id DESC
+        LIMIT ?1
+      )
+      SELECT page.*,
+             COUNT(*) FILTER (WHERE d.status = 'pending') AS pending,
+             COUNT(*) FILTER (WHERE d.status = 'sending') AS sending,
+             COUNT(*) FILTER (WHERE d.status = 'retry') AS retry,
+             COUNT(*) FILTER (WHERE d.status = 'sent') AS sent,
+             COUNT(*) FILTER (WHERE d.status = 'failed') AS failed
+      FROM page LEFT JOIN deliveries AS d ON d.message_id = page.id
+      GROUP BY page.id
+      ORDER BY page.received_at DESC, page.id DESC
+    `).bind(limit + 1, ...(before ?? [])).all<SummaryRow>());
+    const last = results[limit - 1];
+    return {
+      messages: results.slice(0, limit).map(({ received_at, pending, sending, retry, sent, failed, ...preview }) => ({
+        ...preview,
+        received_at: receivedAt(received_at),
+        delivery_counts: { pending, sending, retry, sent, failed },
+      })),
+      // The cursor uses the exact D1 number, not the rounded display timestamp.
+      next_cursor: results.length > limit ? encodeCursor([last.received_at, last.id]) : null,
+    };
+  }
+
+  async detail(id: string) {
+    // Keep a consistent read across messages, decisions, and delivery attempts
+    // without joining the potentially large message and routing decision into one D1 row.
+    const [message, decision, deliveries] = await d1(() => this.db.batch<MessageRow | DecisionRow | DeliveryRow>([
+      this.db.prepare("SELECT id, title, body, priority, received_at FROM messages WHERE id = ?").bind(id),
+      this.db.prepare("SELECT routing_decision_json FROM routing_decisions WHERE message_id = ?").bind(id),
+      this.db.prepare(`
+        SELECT ${deliveryViewColumns} FROM deliveries WHERE message_id = ? ORDER BY created_at, id
+      `).bind(id),
+    ]));
+    const row = message.results[0] as MessageRow | undefined;
+    if (!row) throw new ApiError("message_not_found", 404);
+    const recorded = decision.results[0] as DecisionRow | undefined;
+    return {
+      ...row,
+      received_at: receivedAt(row.received_at),
+      routing_decision: recorded ? decisionView(recorded) : null,
+      deliveries: (deliveries.results as DeliveryRow[]).map(deliveryView),
+    };
+  }
+}

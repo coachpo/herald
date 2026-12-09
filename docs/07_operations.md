@@ -1,122 +1,70 @@
 # Operations
 
-Commands run from the repository root unless stated otherwise. One resident application process serves HTTP, the built UI, and provider delivery. MQTT sends use bounded short-lived child processes, terminated and joined on timeout/cancellation. Keep its data directory on persistent local storage; network filesystems and multiple runtime instances are unsupported.
-
 ## Local startup
 
-Requires Python 3.13+, uv, Node.js 24, and Corepack:
+Use Node.js 24.22+ within the 24.x line and Corepack. Install both packages and apply all pending D1 migrations from the repository root:
 
-```bash
-./start.sh
-```
-
-This installs locked dependencies, builds `frontend/dist`, and runs `herald-backend`. `./start.sh dev` runs the API on 8000 and Vite on 35173 with same-origin API proxying. It stops only children it started and fails if required ports are occupied. Do not run a second API against the same data directory.
-
-Manual equivalent:
-
-```bash
-uv sync --project backend --locked
+```sh
 corepack pnpm@10.30.1 --dir frontend install --frozen-lockfile
-corepack pnpm@10.30.1 --dir frontend build
-uv run --project backend --locked herald-backend
+corepack pnpm@10.30.1 --dir worker install --frozen-lockfile
+corepack pnpm@10.30.1 --dir worker exec cf d1 migrations apply 00000000-0000-4000-8000-000000000001 --local
 ```
 
-Schema initialization and SQLite v1-to-v2 migration are automatic after acquiring the exclusive data-directory lock. There is no external database, separate migration job, or separate worker command. Older PostgreSQL databases are not imported. Back up an existing SQLite store before upgrading; see [Schema upgrades](#schema-upgrades).
+The [Worker configuration](../worker/cloudflare.config.ts) uses a synthetic D1 ID. Keep `--local` on migration and inspection commands, and leave remote bindings disabled. Local dev and CLI commands share the default state directory under `worker/.cloudflare/state/`. Tests use separate disposable bindings.
+
+After supplying local test credentials, run `corepack pnpm@10.30.1 --dir worker dev --host 127.0.0.1` and open the printed URL. The dashboard, management API, ingest API, and health check share one origin. `corepack pnpm@10.30.1 --dir worker build` writes the Worker and assets to `worker/.cloudflare/output/v1/`.
 
 ## Credentials
 
-The default data directory is `./data`. First startup (or `herald-backend init`) creates private `credentials.env` (mode 600), containing `HERALD_ADMIN_TOKEN`, `HERALD_INGEST_TOKEN`, and `HERALD_ENCRYPTION_KEY`. The data directory must have mode 700; existing less-private directories are rejected rather than silently changed. Use a private operator session to obtain only the token needed; do not paste credentials into logs, issue trackers, chat, or source files. The CLI reports the location without printing values.
+Pass local test values as environment variables to the dev process, or use a private `worker/.dev.vars` file (mode `0600`); see the [blank example](../worker/.dev.vars.example). Generate a different value for each binding with `node -p 'require("node:crypto").randomBytes(32).toString("base64url")'`.
 
-Give the management token to the owner for dashboard login and the ingest token to senders. Keep the encryption key private and backed up. To override generated credentials, set all three credential variables together; partial overrides fail. Preserve the encryption key for existing targets.
+- `HERALD_ADMIN_TOKEN`: dashboard and management API.
+- `HERALD_INGEST_TOKEN`: receive-only access. Both tokens must differ and be at least 32 characters.
+- `HERALD_ENCRYPTION_KEY`: a random 32-byte key encoded as unpadded base64url. Preserve it while the database contains targets and when retaining copies of that database.
 
-The application reads process environment, not arbitrary `.env` files. `start.sh` loads an optional root `.env`; Compose reads it for interpolation. Create one only if needed, without overwriting an existing file:
-
-```bash
-test -e .env || cp .env.example .env
-chmod 600 .env
-```
-
-## Container
-
-```bash
-docker compose up -d --build
-docker compose logs --tail=100 herald
-```
-
-The root build context uses `backend/Dockerfile` to build the UI and backend into one image. The `herald` service stores SQLite and credentials in the `herald_data` named volume and publishes only `127.0.0.1:8000`. The container runs as uid/gid 10001. Bind mounts, if substituted, must be writable by that user. `HERALD_DATA_DIR` in the container is always `/data`; changing a host-shell variable does not relocate the named volume.
-
-Use `docker compose stop herald` before offline maintenance. `docker compose down` retains the named volume; never use `down -v` unless you intend to delete the instance and credentials. Do not scale the service. The data-directory lock rejects a second process, and SQLite is local single-instance storage.
-
-For remote access, terminate TLS in a reverse proxy and explicitly route it to the loopback port. Keep tokens out of URLs and proxy logs. The application ignores forwarded headers; authenticate with bearer tokens.
-
-## Configuration
-
-| Variable | Default | Meaning |
-| --- | --- | --- |
-| `HERALD_DATA_DIR` | `./data` | SQLite, credentials, process lock; `/data` in Compose |
-| `HERALD_HOST` | `127.0.0.1` | HTTP bind; container uses `0.0.0.0` internally |
-| `HERALD_PORT` | `8000` | HTTP port; Compose variable chooses host port |
-| `HERALD_DELIVERY_TIMEOUT` | `10` | Per-attempt provider timeout, seconds |
-| `HERALD_MAX_ATTEMPTS` | `5` | Attempts per automatic/manual retry cycle |
-| `HERALD_BACKOFF_BASE` | `5` | Initial retry delay, seconds |
-| `HERALD_BACKOFF_MAX` | `300` | Maximum retry delay, seconds |
-| `HERALD_CONCURRENCY` | `4` | Maximum concurrent provider attempts |
-| `HERALD_RETENTION_DAYS` | `30` | Successful-history cleanup threshold |
-| `HERALD_ADMIN_TOKEN` | generated | Management API/dashboard credential |
-| `HERALD_INGEST_TOKEN` | generated | External receive-only credential |
-| `HERALD_ENCRYPTION_KEY` | generated | Fernet key for target configuration |
-
-Worker settings must be positive. Credential tokens must differ and contain at least 32 characters. Run only one HTTP worker. Later attempts read the current target configuration, so edits can change where pending jobs are sent. Disabling a target excludes it from new receipts; already accepted jobs still run. Inspect pending work before modifying destinations.
+Keep real credentials out of Git and logs. A hosted database restore does not restore Worker secret bindings; retain the corresponding encryption key separately in protected storage.
 
 ## Routing configuration
 
-Manage rules in the existing Targets workspace or with the admin-only `GET/PUT /api/routing` endpoints. Saving replaces the complete ordered array using the revision last read. On `409 routing_changed`, reload and reconcile edits rather than overwriting another saved configuration. Clearing rules is a valid revisioned update. Before deleting a target, remove every rule reference, including disabled rules; referenced targets return `409 target_referenced_by_routing` and targets with unfinished work remain protected.
-
-Automatic sends use all enabled matching rules, with each rule's conditions ANDed and all matched targets deduplicated. Only zero matching rules fall back to enabled defaults. Every selected target must exist and be enabled, otherwise the whole receipt fails; there is no partial receipt or silent default fallback for an unavailable matched target. A nonempty explicit target list bypasses routing. No matching/default targets produces `400 no_targets`. See [API](04_api_spec.md#routing-configuration) for condition operators and validation.
-
-Rules and default flags affect new receipts only. A repeated idempotent request returns its original receipt before evaluating current rules or target availability. Recorded decisions contain the mode, revision, and matched rule IDs, not a historical copy of rules or addresses. Existing deliveries never reroute during retries or recovery, but they read the current target configuration on claim; inspect pending work before changing credentials or destinations.
+Edit rules in Targets or through the revisioned [management API](04_api_spec.md#routing-configuration). On `409 routing_changed`, reload and reconcile before saving. Remove references from every rule, including disabled ones, before deleting a target. Inspect accepted work before editing destination settings: retries preserve the selected target, but each claim reads that target's current configuration.
 
 ## Delivery and recovery
 
-An accepted receipt means SQLite committed the message and every selected delivery. Provider failures retry with exponential backoff, then remain `failed` after the attempt-cycle limit. Use the dashboard or `POST /api/deliveries/{id}/retry` to retry an individual failure; successful deliveries are not resent. Each attempt increments total and cycle counters before sending.
+The configured Cron schedule is once per minute UTC. On an empty local database, explicitly trigger the scheduled handler before checking health (use the actual server port):
 
-Startup recovers `sending` deliveries interrupted by a crash. A provider may already have received one, so duplicates are possible. This is at-least-once delivery. Keep senders' idempotency keys stable when retrying receipt requests; do not reuse a key for a different payload.
+```sh
+curl 'http://127.0.0.1:5173/cdn-cgi/local/scheduled?format=json'
+curl --fail-with-body 'http://127.0.0.1:5173/health'
+```
 
-There is no cleanup scheduler. The dashboard or `POST /api/cleanup` triggers cleanup, which only removes messages for which every delivery succeeded and the last completion exceeds the retention threshold. Pending and failed records are retained. Targets with unfinished work or rule references cannot be deleted. Check outstanding work and disk space during operations; provider/network failures do not justify deleting the queue.
+A successful scan records a heartbeat even with no deliveries. `/health` returns `503` when D1 is unavailable, or reports a connected database with a missing or stale scheduler heartbeat. When the scheduler is healthy, check the due count and delivery details separately: scheduler health does not prove a provider accepted a message.
+
+A result-write failure stops further claims in that scan. Outstanding leases can be recovered after expiry; an unknown commit result is resolved from the durable state, not assumed to be a rollback. A provider might accept an attempt before its result is recorded. Keep a stable idempotency key when retrying a receipt; provider effects may still repeat.
+
+Cleanup is manual and only removes messages whose deliveries are all `sent` and past the retention threshold. Resolve delivery failures without deleting unfinished work. The current policy is defined in [delivery-policy.ts](../worker/src/delivery-policy.ts).
 
 ## Backup and restore
 
-`scripts/backup_db.sh` uses SQLite's online backup API to create a consistent `herald.sqlite3` plus a private copy of `credentials.env` in a new timestamped directory. Backups contain sensitive data and credentials; restrict access. It does not install a schedule or delete old backups. If credentials come from the environment instead, back them up separately in your secret manager.
+Protect any D1 export or copy as application data. Keep the matching target-encryption key separately. For any future hosted recovery, verify the [D1 Time Travel](https://developers.cloudflare.com/d1/reference/time-travel/) retention window and rehearse recovery on an explicitly authorized isolated target before applying it anywhere else.
 
-For local runs:
-
-```bash
-HERALD_DATA_DIR=/absolute/path/to/data BACKUP_DIR=/private/backups ./scripts/backup_db.sh
-```
-
-For Compose, use the same script inside the container and copy the generated directory to protected storage:
-
-```bash
-docker compose exec -T herald sh -c 'HERALD_DATA_DIR=/data BACKUP_DIR=/tmp/herald-backups /app/scripts/backup_db.sh'
-# Copy the specific backup directory reported above; destination must be private.
-docker compose cp herald:/tmp/herald-backups/<backup-directory> /private/backups/
-```
-
-For restore, stop all writers and preserve the current data directory first. Restore the backed-up SQLite file and the matching credential file into an empty replacement directory with owner-only permissions (directory 700, credential file 600). If environment credentials were used, supply that same encryption key. Do not restore a database over a running process, copy a live database without its WAL, or mix a database with unrelated keys. Point the instance at the replacement directory, start it, check `/health`, inspect targets/history, and verify queued delivery recovery. Provider effects may repeat after restoring older queue state.
+A Worker version rollback does not roll back D1. Restoring D1 to an older point can remove later receipts or replay deliveries that were already accepted by providers. Confirm the database, restore point, and matching key; coordinate receipt writers and scheduled dispatch before the approved restore. Verify schema compatibility, readable targets, receipt history, and lease recovery before resuming delivery. Do not overwrite or import a previous release's runtime data as part of local setup.
 
 ## Schema upgrades
 
-Before replacing a v1 application, use the existing backup procedure above to preserve its database and matching credentials, then stop its writer. Start the new application against that same protected data directory. After obtaining the existing exclusive process lock, startup upgrades v1 to v2 in one transaction: create `routing_config` at revision 0 with no rules, add nullable message routing decisions, and update `PRAGMA user_version`. DDL, initial configuration, and version roll back together if migration fails. Existing message IDs, idempotency fingerprints/keys, delivery states and counters, encrypted configurations, foreign keys, and uniqueness constraints are preserved. Old messages display no recorded routing explanation; existing queued work keeps its selected targets.
-
-New stores initialize directly at v2. Repeated initialization does not reset saved routing or its revision, and an unsupported higher version is rejected. There is no downgrade migration and no promise that the old application can read a v2 database. To roll back an upgrade, stop the new writer, preserve its state, and restore the original v1 backup with its matching credentials before starting the old version. Restoring an older queue can repeat provider effects. Never replace a live database or discard unfinished work merely to downgrade.
+Apply numbered [migrations](../worker/migrations/) in order; do not rewrite an applied migration. Use the same local-only migration command as at startup. For a hosted change, the target database, credentials, migration, compatibility, and recovery procedure require separate approval and validation. The repository has no production binding configured.
 
 ## Validation
 
-```bash
-uv run --project backend --locked pytest backend/tests -q
+With both lockfiles installed, run:
+
+```sh
+node scripts/sync_version.mjs --check
+node scripts/sync_openapi.mjs --check
 corepack pnpm@10.30.1 --dir frontend lint
-corepack pnpm@10.30.1 --dir frontend build
-python3 scripts/sync_version.py --check
+corepack pnpm@10.30.1 --dir frontend typecheck
+corepack pnpm@10.30.1 --dir worker build
+corepack pnpm@10.30.1 --dir worker test
+corepack pnpm@10.30.1 --dir worker test:browser
 ```
 
-Tests use temporary SQLite files and mocked providers. `GET /health` returns `503` for database failure or a stopped delivery task. A delivery-result database failure stops the loop instead of silently losing work; resolve the storage problem and restart the instance so startup recovery requeues interrupted work. A healthy API does not prove an external provider delivered a message.
+Worker tests need `openssl` for temporary certificates. Browser acceptance uses the built artifacts and an installed Chromium-based browser; set `HERALD_BROWSER_EXECUTABLE` to its binary if there is no suitable default. Tests intercept DNS and provider traffic. Local evidence does not establish hosted D1 concurrency or unknown-commit behavior, real Cron timing, or production DNS/TLS and recovery.

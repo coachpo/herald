@@ -1,10 +1,10 @@
 # API
 
-All send bodies use `Content-Type: application/json`. `Authorization: Bearer <token>` is required: the ingest token is accepted only by `/api/ingest`, and the independent admin token protects management routes. `/health` is public. Tokens are compared using constant-time digest comparisons.
+The [generated OpenAPI document](openapi.yaml) defines paths, request fields, and response schemas. Authenticate with `Authorization: Bearer <token>`: the ingest token is accepted only by `POST /api/ingest`; the separate management token protects the other API routes. Missing or invalid tokens return `401 invalid_token` with a Bearer challenge. `GET /health` is public. Unknown API paths return JSON `404`, not the dashboard.
 
 ## Receive a message
 
-`POST /api/ingest` (ingest token) and `POST /api/messages` (admin token) use the same durable receipt operation:
+`POST /api/ingest` and `POST /api/messages` use the same durable receipt operation and idempotency namespace. JSON writes require `Content-Type: application/json` and are limited to 1 MiB. Message `body` must be nonempty; `title` defaults to empty and integer `priority` to 3 (range 1–5). For example:
 
 ```json
 {
@@ -16,44 +16,33 @@ All send bodies use `Content-Type: application/json`. `Authorization: Bearer <to
 }
 ```
 
-`body` is required and nonempty. `title` defaults to empty; `priority` is an integer from 1 to 5 and defaults to 3. `target_ids` and `idempotency_key` are optional. Unknown fields are rejected and request bodies are limited to 1 MiB.
+- A nonempty `target_ids` array selects only those targets. IDs are deduplicated and explicit selection bypasses rules and defaults.
+- Omitting `target_ids` or passing `null` selects the union of all enabled matching rules' targets. Only zero matching rules trigger fallback to all enabled default targets.
+- An empty selection, including explicit `[]`, returns `400 no_targets`. Any missing, disabled, or unsupported selected target returns `400 target_unavailable` for the whole request. Neither failure stores a partial receipt or causes a fallback.
 
-- A nonempty `target_ids` array selects only those targets, deduplicates IDs, and bypasses rules and defaults. An explicit `[]` is rejected.
-- Omitted or `null` `target_ids` selects the union of all enabled matching rules. Only zero matching rules fall back to all enabled default targets; defaults are not added to a matched rule's targets.
-- Every selected target must exist and be enabled or the whole request returns `400 target_unavailable`. An empty final selection returns `400 no_targets`. Neither case stores a partial message or any deliveries, and unavailable rule targets do not trigger fallback.
-
-The first accepted message returns `201` after its message, routing decision, and all delivery jobs commit. Same key and same request return `200` with `duplicate: true`; same key and different request return `409`. The existing request fingerprint is unchanged: normalized request content and explicit target IDs determine it; explicit target order and duplicate IDs are equivalent. The fingerprint does not include routing revisions or calculated targets. Existing-key replay is checked before selecting targets, so changing rules, defaults, or target availability does not recalculate or add deliveries to a replayed receipt. This applies across both send endpoints. Omitting the key always creates a new message. The key is part of the JSON body, not a relay header. A receipt success is not provider-delivery success.
+A new accepted message returns `201` with its `message_id` and `duplicate: false`, only after the message, decision, and jobs commit. The same key and normalized request return `200` with the original ID and `duplicate: true`, even if targets or rules changed. A different request with the same key returns `409 idempotency_conflict`. Order and duplicates in explicit targets do not change the normalized request; calculated targets and rule revisions are not part of its fingerprint. Omitting the key creates a new message. Keep the same key and payload when recovering from a timeout with an unknown commit result. A receipt is not a provider acknowledgment.
 
 ## Management
 
-| Method | Path | Purpose |
-| --- | --- | --- |
-| GET | `/api/session` | Verify the management token |
-| GET | `/api/settings` | Read nonsecret operational settings |
-| GET / POST | `/api/targets` | List/create forwarding targets |
-| PUT / DELETE | `/api/targets/{id}` | Replace/delete a target, subject to outstanding-work and rule-reference constraints |
-| GET / PUT | `/api/routing` | Read/replace the complete revisioned routing configuration |
-| GET | `/api/messages` | Paginated message list (`limit`, `before`) |
-| GET | `/api/messages/{id}` | Message and per-target delivery details |
-| POST | `/api/deliveries/{id}/retry` | Retry only a terminally failed delivery |
-| POST | `/api/cleanup` | Apply the successful-history retention policy |
+`GET /api/session` verifies the management token without setting a session cookie. `GET /api/settings` exposes the ingest path and delivery policy, not secrets.
 
-A target has `name`, `kind` (`bark`, `ntfy`, `mqtt`, `gotify`), `config`, `is_default`, and `enabled`. Configurations are encrypted at rest; secret fields are omitted in read responses. On a same-kind update, omit an unchanged secret field to preserve it. Supply a new value to replace it; changing provider kind requires complete configuration and is rejected while unfinished work exists.
+`GET /api/messages` returns title/body previews of at most 200 characters and counts by delivery state. It sorts by `(received_at, id)` descending, including when receipt times tie. Pass the previous page's opaque `next_cursor` as `before`; a null cursor is the end. `limit` defaults to 50 and accepts 1–100. Invalid limits or cursors return `400 invalid_page_size` or `400 invalid_cursor`. Use `GET /api/messages/{message_id}` for full content, its recorded routing decision, and individual delivery states. Unknown IDs return `404 message_not_found`. These four management reads set `Cache-Control: no-store` on successful responses.
 
-`is_default` participates only in automatic selection when zero enabled rules match. Disabling a target excludes it from new selections but does not cancel accepted deliveries. A target referenced by any rule, including a disabled rule, cannot be deleted: `DELETE` returns `409 target_referenced_by_routing` until all references are removed. The existing unfinished-work deletion check still applies. Successfully delivered history remains available after an otherwise permitted deletion.
+Target management supports three kinds for creation and updates:
 
 | Kind | Configuration |
 | --- | --- |
 | Bark | `server_base_url`, `device_key` |
 | ntfy | `server_base_url`, `topic`, optional `access_token` |
 | Gotify | `server_base_url`, `app_token` |
-| MQTT | `broker_host`, `topic`; optional `broker_port` (1883), `username`/`password` together, `tls` (false), `qos` (1), `retain` (false) |
 
-Destinations must satisfy SSRF protection at configuration and dispatch. HTTP redirects are not followed. MQTT private destinations are also rejected. Provider failures expose sanitized categories, never credentials or complete transport exception strings.
+Target secrets are omitted in responses. On a same-kind update, omit an unchanged secret to preserve it. Changing kind requires the new kind's configuration and is rejected if unfinished work exists. Disabling a target excludes it from new receipts but does not cancel accepted deliveries. Deletion returns `409 target_referenced_by_routing` if any rule references it, including a disabled rule, or `409 target_has_unfinished_deliveries` if it still has unfinished work.
+
+Only public domain names on HTTP port 80 or HTTPS port 443 are supported. New MQTT, IP literals, and non-default ports return `422 unsupported_target`. An unsupported record already present in D1 remains visible with `delivery_error: "unsupported_target"`; it is unavailable for new receipts. A job already queued for such a target is marked `failed` with `last_error: "unsupported_target"`, without sending or rerouting. See [Security](06_security_privacy.md) for DNS and redirect checks.
 
 ## Routing configuration
 
-`GET /api/routing` requires the admin token and initially returns `{"revision": 0, "rules": []}`. `PUT /api/routing` also requires the admin token and `Content-Type: application/json`. Submit the revision read from the server and the complete ordered rules array, for example:
+`GET /api/routing` initially returns `{"revision": 0, "rules": []}`. To replace the complete ordered array, submit the current revision to `PUT /api/routing`, for example:
 
 ```json
 {
@@ -69,22 +58,18 @@ Destinations must satisfy SSRF protection at configuration and dispatch. HTTP re
 }
 ```
 
-Rule IDs are nonempty stable strings, unique within the configuration. `enabled` defaults to `true`; `all` and `target_ids` must be nonempty. The server sorts and deduplicates each target list. Conditions are flat and ANDed within a rule:
+Rule IDs are nonempty and unique in the configuration. Each rule has a nonempty `all` array and nonempty `target_ids`; the server sorts and deduplicates targets. `enabled` defaults to `true`. Conditions within a rule are ANDed, and all enabled matching rules contribute targets. Order affects matched IDs, not send priority.
 
 | Field | Operators | Value |
 | --- | --- | --- |
-| `priority` | `eq`, `gte`, `lte` | Strict integer 1–5; strings, booleans, and floats are invalid |
-| `title`, `body` | `eq`, `prefix`, `contains` | String, compared as supplied with case sensitivity and no trimming |
+| `priority` | `eq`, `gte`, `lte` | Strict integer 1–5 |
+| `title`, `body` | `eq`, `prefix`, `contains` | Case-sensitive string, without trimming |
 
-Matching uses the normalized message defaults. Enabled rules are scanned from top to bottom; all matches contribute targets by set union without stopping or overwriting. Rule order determines configuration and matched-ID order, not target priority or send order. Unknown fields, invalid types/expressions, and duplicate rule IDs return `422`. Saving validates every target reference, including those in disabled rules; a missing target returns `400 target_unavailable`. Disabled targets may be referenced, but a matching selection of one is rejected at receipt time.
-
-A successful replacement returns `200` with the incremented revision and normalized rules. An empty array clears rules and still increments the revision. A stale revision returns `409 routing_changed` without changing configuration. Reload before reconciling and resubmitting edits; stale clients must not overwrite a newer revision. Configuration replacement and receipt selection are serialized in SQLite write transactions.
-
-Rules and defaults affect new receipts only; existing delivery sets are fixed. Retries and recovery do not match rules again. An attempt reads the target's latest configuration at claim time, so destination configuration is not a snapshot. Explicit target selection can bypass routing; rules are not a mandatory archival policy.
+Matching uses normalized message defaults. A save validates target references, including those in disabled rules, and returns `400 target_unavailable` for a missing ID. A saved reference is not proof of availability when a message arrives. A successful save, including clearing all rules, returns `200` with the incremented revision. A stale revision returns `409 routing_changed`; reload and reconcile rather than overwriting a newer configuration.
 
 ## Recorded routing decisions
 
-Message list and detail responses add nullable `routing_decision` without changing pagination or delivery fields. For example:
+Message detail returns the recorded `routing_decision`, or null if no decision exists for that record. For example:
 
 ```json
 {
@@ -94,10 +79,10 @@ Message list and detail responses add nullable `routing_decision` without changi
 }
 ```
 
-`mode` is `explicit`, `rules`, or `defaults`. Explicit selection records a null `rules_revision` and an empty matched list. Automatic selection records the configuration revision used; default fallback records an empty matched list. Pre-upgrade messages have `routing_decision: null`; their original selection method is not inferred. Decisions contain only mode, revision, and matched IDs, not complete historical rules or target configurations, and are not used to recalculate deliveries. Use the persisted delivery records for actual targets and outcomes. The receipt body itself is unchanged.
+Explicit selection records `mode: "explicit"`, null revision, and no matched IDs. Automatic selection records the configuration revision and uses `mode: "rules"` with matched IDs in rule order, or `mode: "defaults"` with none. The record does not reconstruct the past configuration; delivery records identify the actual target set and outcomes.
 
 ## Delivery states
 
-Each target progresses from `pending` to `sending`, then `sent`, delayed `retry`, or terminal `failed`. Failed retries preserve total attempts and start a new bounded attempt cycle. `sent` deliveries cannot be retried. See [Architecture](02_architecture.md) for crash/retry semantics and [generated schema](openapi.yaml) for request models.
+A job progresses from `pending` to `sending`, then `sent`, delayed `retry`, or terminal `failed`. Only a failed delivery can be reopened through `POST /api/deliveries/{delivery_id}/retry`; other states return `409 only_failed_deliveries_can_retry`. A successful manual retry resets the cycle counter and preserves total attempts. Delivery `2xx` means provider acceptance, not end-device display.
 
-HTTP `2xx` delivery outcomes mean provider acceptance, not end-device display. MQTT QoS 0 confirms the local publish write; QoS 1 waits for broker PUBACK and QoS 2 for the QoS exchange. None proves consumer processing. ntfy uses its JSON publisher to retain Unicode titles.
+`POST /api/cleanup` returns the number of messages removed and only removes fully delivered history past retention. `GET /health` distinguishes unavailable D1 from a connected database with absent or stale scheduled scan activity; both return `503`. A recent successful scan returns `200`, with the last scan time and count of due jobs. Health does not prove that a provider received or displayed a message.

@@ -1,7 +1,7 @@
-# API and DTOs
+# API client and DTOs
 
-`api.ts` adds the management Bearer token to same-origin `/api` requests and uses `credentials: "omit"`. It preserves HTTP status in `ApiError` so the application clears authentication on 401. Do not log request headers or tokens.
+The same-origin client preserves HTTP status in `ApiError` for `401` handling. Do not log request headers or tokens.
 
-`types.ts` describes the current single-user API. Change callers when contracts change rather than introducing legacy DTOs or casts that conceal mismatches. Ingest uses a separate token and is not called by the dashboard; the send form uses the authenticated management `/api/messages` endpoint.
+Keep DTOs aligned with the [Worker OpenAPI](../../../docs/openapi.yaml), with distinct list-summary and detail types. Update callers instead of introducing speculative compatibility paths. The dashboard sends with the management token; ingestion has a separate token and endpoint.
 
-Follow the frontend lint/build commands in its parent guide.
+Follow the frontend lint and type-check commands in the [dashboard README](../../README.md).
