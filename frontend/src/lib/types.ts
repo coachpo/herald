@@ -1,4 +1,5 @@
-export type Kind = "bark" | "ntfy" | "mqtt" | "gotify";
+export type SupportedKind = "bark" | "ntfy" | "gotify";
+export type Kind = SupportedKind | "mqtt";
 export type Config = Record<string, string | number | boolean>;
 export type Target = {
   id: string;
@@ -7,8 +8,11 @@ export type Target = {
   config: Config;
   is_default: boolean;
   enabled: boolean;
+  delivery_error?: "unsupported_target";
 };
-export type TargetInput = Omit<Target, "id">;
+export type TargetInput = Omit<Target, "id" | "kind" | "delivery_error"> & {
+  kind: SupportedKind;
+};
 export type RoutingCondition =
   | { field: "priority"; op: "eq" | "gte" | "lte"; value: number }
   | { field: "title" | "body"; op: "eq" | "prefix" | "contains"; value: string };
@@ -26,12 +30,17 @@ export type RoutingDecision = {
 };
 export type Delivery = {
   id: string;
-  target_id: string;
+  message_id: string;
+  target_id: string | null;
   target_name: string;
+  kind: Kind;
   status: "pending" | "sending" | "retry" | "sent" | "failed";
   attempts: number;
+  cycle_attempts: number;
   last_error: string | null;
-  available_at: string | null;
+  available_at: string;
+  created_at: string;
+  updated_at: string;
   completed_at: string | null;
 };
 export type Message = {
@@ -43,9 +52,19 @@ export type Message = {
   routing_decision: RoutingDecision | null;
   deliveries: Delivery[];
 };
-export type MessagePage = { messages: Message[]; next_cursor?: string | null };
+export type DeliveryCounts = Record<Delivery["status"], number>;
+export type MessageSummary = {
+  id: string;
+  title_preview: string;
+  body_preview: string;
+  priority: number;
+  received_at: string;
+  delivery_counts: DeliveryCounts;
+};
+export type MessagePage = { messages: MessageSummary[]; next_cursor: string | null };
 export type Settings = {
   ingest_path: string;
   retention_days: number;
   max_attempts: number;
+  delivery_timeout: number;
 };

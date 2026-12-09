@@ -1,0 +1,476 @@
+import assert from 'node:assert/strict';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { before, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
+import { Miniflare, Response as MiniflareResponse } from 'miniflare';
+import { encryptConfig } from '../src/security.ts';
+
+const migrations = new URL('../migrations/', import.meta.url);
+const cron = '* * * * *';
+const retentionSeconds = 30 * 86_400;
+const timeout = 20_000;
+let workerSource;
+
+before(async () => {
+  const { outputFiles } = await build({
+    entryPoints: [fileURLToPath(new URL('./fixture-delivery.ts', import.meta.url))],
+    format: 'esm',
+    bundle: true,
+    platform: 'neutral',
+    external: ['node:*'],
+    write: false,
+  });
+  workerSource = outputFiles[0].text;
+});
+
+async function fixture(t, { alternateKey = false } = {}) {
+  const token = () => randomBytes(32).toString('base64url');
+  const adminToken = token();
+  const ingestToken = token();
+  const encryptionKey = token();
+  const databaseId = randomUUID();
+  const scratch = await mkdtemp(join(tmpdir(), 'herald-delivery-tests-'));
+  let mf;
+  const armed = [];
+  const gates = new Set();
+  const providerCalls = [];
+  let dnsCalls = 0;
+  let providerStatus = 204;
+  let now = Math.ceil(Date.now() / 1000) + 60;
+  t.after(async () => {
+    for (const gate of gates) gate.released.resolve(204);
+    try {
+      await mf?.dispose();
+    } finally {
+      await rm(scratch, { recursive: true, force: true });
+    }
+  });
+
+  function holdNext(count = 1) {
+    const entered = Promise.withResolvers();
+    const released = Promise.withResolvers();
+    const gate = { remaining: count, entered, released };
+    armed.push(gate);
+    gates.add(gate);
+    return { entered: entered.promise, release: (status = 204) => released.resolve(status) };
+  }
+
+  async function outbound(request) {
+    const url = new URL(request.url);
+    if (url.origin === 'https://cloudflare-dns.com') {
+      assert.equal(url.pathname, '/dns-query');
+      assert.equal(url.searchParams.get('name'), 'provider.example');
+      const type = url.searchParams.get('type');
+      assert.ok(type === '1' || type === '28');
+      dnsCalls++;
+      return MiniflareResponse.json({
+        Status: 0,
+        Answer: [{ type: Number(type), data: type === '1' ? '8.8.8.8' : '2606:4700:4700::1111' }],
+      });
+    }
+    // This is the entire outbound transport for both Workers. Nothing forwards
+    // requests beyond workerd's controlled service binding.
+    assert.equal(url.origin, 'https://provider.example');
+    assert.ok(['/ntfy', '/other'].includes(url.pathname));
+    assert.equal(request.method, 'POST');
+    const { message } = await request.json();
+    providerCalls.push(message);
+    let status = providerStatus;
+    const gate = armed[0];
+    if (gate) {
+      if (--gate.remaining === 0) {
+        armed.shift();
+        gate.entered.resolve();
+      }
+      status = await gate.released.promise;
+      gates.delete(gate);
+    }
+    return new MiniflareResponse(null, { status });
+  }
+
+  const worker = (name, key) => ({
+    dev: { outboundService: { type: 'fetcher', handler: outbound } },
+    config: {
+      name,
+      compatibilityDate: '2026-12-07',
+      triggers: [{ type: 'scheduled', schedule: cron }],
+      manifest: {
+        mainModule: 'delivery-fixture.mjs',
+        modules: { 'delivery-fixture.mjs': { type: 'esm', contents: workerSource } },
+      },
+      env: {
+        DB: { type: 'd1', id: databaseId, dev: { remote: false } },
+        HERALD_ADMIN_TOKEN: { type: 'text', value: adminToken },
+        HERALD_INGEST_TOKEN: { type: 'text', value: ingestToken },
+        HERALD_ENCRYPTION_KEY: { type: 'text', value: key },
+        TEST_CONTROL: {
+          type: 'fetcher',
+          handler(request) {
+            assert.equal(request.url, 'http://test-control/now');
+            return new MiniflareResponse(String(now));
+          },
+        },
+      },
+    },
+  });
+  mf = new Miniflare({
+    host: '127.0.0.1',
+    port: 0,
+    cf: false,
+    telemetry: { enabled: false },
+    resourceTmpPath: scratch,
+    workers: [
+      worker('herald-delivery-test', encryptionKey),
+      ...(alternateKey ? [worker('herald-wrong-key', token())] : []),
+    ],
+  });
+  const base = await mf.ready;
+  assert.equal(base.hostname, '127.0.0.1');
+  const db = await mf.getD1Database('DB');
+  for (const file of (await readdir(migrations)).filter((name) => name.endsWith('.sql')).sort()) {
+    await db.batch([db.prepare(await readFile(new URL(file, migrations), 'utf8'))]);
+  }
+  const mainWorker = await mf.getWorker('herald-delivery-test');
+  const otherWorker = alternateKey ? await mf.getWorker('herald-wrong-key') : null;
+
+  async function request(method, path, body, credential = path === '/api/ingest' ? ingestToken : adminToken) {
+    const response = await fetch(new URL(path, base), {
+      method,
+      headers: {
+        authorization: `Bearer ${credential}`,
+        ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.any([t.signal, AbortSignal.timeout(timeout / 2)]),
+    });
+    return { status: response.status, payload: await response.json() };
+  }
+
+  // Use workerd's scheduled RPC, not a test HTTP route or an injected handler.
+  // The event deliberately carries a stale schedule timestamp. Delivery uses
+  // the current clock, not the timestamp of a delayed Cron event.
+  const scheduled = (instance = mainWorker) => instance.scheduled({ cron, scheduledTime: new Date(0) });
+  const rows = async () => (await db.prepare(`
+    SELECT m.body, d.id, d.message_id, d.target_id, d.status, d.attempts, d.cycle_attempts,
+           d.lease_token, d.lease_expires_at, d.available_at, d.completed_at, d.last_error
+    FROM deliveries d JOIN messages m ON m.id = d.message_id
+    ORDER BY d.available_at, d.id
+  `).all()).results;
+  return {
+    db, rows, request, scheduled, holdNext, providerCalls,
+    get now() { return now; },
+    set now(value) { now = value; },
+    get dnsCalls() { return dnsCalls; },
+    set providerStatus(status) { providerStatus = status; },
+    wrongKeyScan: otherWorker && (() => scheduled(otherWorker)),
+    scanMarker: () => db.prepare('SELECT last_success_at FROM delivery_scan_state WHERE id = 1').first('last_success_at'),
+    unauthorized: (method, path) => request(method, path, undefined, ingestToken),
+    encrypt: (config) => encryptConfig(config, encryptionKey),
+  };
+}
+
+async function target(f, name = 'ntfy', isDefault = true) {
+  const result = await f.request('POST', '/api/targets', {
+    name,
+    is_default: isDefault,
+    kind: 'ntfy',
+    config: { server_base_url: `https://provider.example/${name}`, topic: 'alerts' },
+  });
+  assert.equal(result.status, 201, JSON.stringify(result.payload));
+  return result.payload.id;
+}
+
+async function submit(f, body, targetIds) {
+  const result = await f.request('POST', '/api/ingest', {
+    body,
+    idempotency_key: body,
+    ...(targetIds ? { target_ids: targetIds } : {}),
+  });
+  assert.equal(result.status, 201, JSON.stringify(result.payload));
+  return result.payload.message_id;
+}
+
+test('scheduled scans share one global lease limit and recover a failed result write', { timeout }, async (t) => {
+  const f = await fixture(t);
+  await target(f);
+  for (let i = 0; i < 5; i++) await submit(f, `queued-${i}`);
+  const [failedWrite] = await f.rows();
+  await f.db.prepare(`
+    CREATE TRIGGER reject_delivery_result BEFORE UPDATE OF status ON deliveries
+    WHEN OLD.id = '${failedWrite.id}' AND OLD.status = 'sending' AND NEW.status = 'sent'
+    BEGIN SELECT RAISE(ABORT, 'staged D1 result-write failure'); END
+  `).run();
+
+  const gate = f.holdNext(4);
+  const firstScan = f.scheduled();
+  await gate.entered;
+  const during = await f.rows();
+  const held = during.filter((row) => row.status === 'sending');
+  assert.equal(held.length, 4);
+  assert.ok(held.every(({ attempts, cycle_attempts, lease_token, lease_expires_at }) =>
+    attempts === 1 && cycle_attempts === 1 && lease_token && lease_expires_at === f.now + 30));
+  const [waiting] = during.filter((row) => row.status === 'pending');
+  assert.ok(waiting && held.every((row) => row.body !== waiting.body));
+  const overlapped = await f.scheduled();
+  assert.equal(overlapped.outcome, 'ok');
+  assert.equal(f.providerCalls.length, 4);
+  assert.equal(new Set(f.providerCalls).size, 4);
+  assert.deepEqual(await f.rows(), during);
+  const overlapMarker = await f.scanMarker();
+  assert.equal(overlapMarker, f.now);
+
+  f.now += 1;
+  gate.release();
+  const failed = await firstScan;
+  assert.equal(failed.outcome, 'exception');
+  assert.equal(await f.scanMarker(), overlapMarker);
+  const afterFailure = await f.rows();
+  const suspect = afterFailure.find((row) => row.id === failedWrite.id);
+  assert.equal(suspect.status, 'sending');
+  assert.equal(suspect.lease_token, held.find((row) => row.id === suspect.id).lease_token);
+  assert.equal(afterFailure.find((row) => row.id === waiting.id).status, 'pending');
+  assert.equal(afterFailure.filter((row) => row.status === 'sent').length, 3);
+  assert.equal(f.providerCalls.length, 4); // no fifth claim after the write failed
+
+  await f.db.prepare('DROP TRIGGER reject_delivery_result').run();
+  f.now = suspect.lease_expires_at;
+  const recovery = await f.scheduled();
+  assert.equal(recovery.outcome, 'ok');
+  const final = await f.rows();
+  assert.ok(final.every((row) => row.status === 'sent' && row.lease_token === null && row.completed_at !== null));
+  assert.equal(final.find((row) => row.id === suspect.id).attempts, 2);
+  assert.equal(final.find((row) => row.id === waiting.id).attempts, 1);
+  assert.equal(f.providerCalls.filter((body) => body === suspect.body).length, 2);
+  assert.equal(f.providerCalls.length, 6);
+  t.diagnostic(JSON.stringify({ overlap: overlapped.outcome, active: held.length, failedScan: failed.outcome,
+    afterFailure: { sending: 1, pending: 1, sent: 3 }, recovered: recovery.outcome,
+    final: { sent: final.length, recoveredAttempts: 2, providerRequests: f.providerCalls.length } }));
+});
+
+test('a late successful provider result cannot complete an expired or replaced lease', { timeout }, async (t) => {
+  const f = await fixture(t);
+  await target(f);
+  await submit(f, 'expired-without-replacement');
+  const gate = f.holdNext();
+  const lateScan = f.scheduled();
+  await gate.entered;
+  const [expired] = await f.rows();
+  f.now = expired.lease_expires_at;
+  gate.release();
+  await lateScan;
+  assert.deepEqual(await f.rows(), [expired]);
+  assert.equal(f.providerCalls.length, 1);
+
+  const expiredRecovery = await f.scheduled();
+  assert.equal(expiredRecovery.outcome, 'ok');
+  assert.equal((await f.rows())[0].attempts, 2);
+  await submit(f, 'replaced-before-result');
+  const oldGate = f.holdNext();
+  const oldScan = f.scheduled();
+  await oldGate.entered;
+  const old = (await f.rows()).find((row) => row.body === 'replaced-before-result');
+  f.now = old.lease_expires_at;
+
+  const newGate = f.holdNext();
+  const newScan = f.scheduled();
+  await newGate.entered;
+  const replacement = (await f.rows()).find((row) => row.id === old.id);
+  assert.equal(replacement.status, 'sending');
+  assert.notEqual(replacement.lease_token, old.lease_token);
+  assert.equal(replacement.attempts, 2);
+  oldGate.release();
+  await oldScan;
+  assert.deepEqual((await f.rows()).find((row) => row.id === old.id), replacement);
+  newGate.release(500);
+  const takeover = await newScan;
+  assert.equal(takeover.outcome, 'ok');
+  const final = (await f.rows()).find((row) => row.id === old.id);
+  assert.equal(final.status, 'retry');
+  assert.equal(final.last_error, 'http_500');
+  assert.equal(final.available_at, f.now + 10);
+  t.diagnostic(JSON.stringify({ atExpiryKeptLease: true, replacementAttempts: replacement.attempts,
+    afterOldSuccess: 'sending', newCompletion: final.status, error: final.last_error }));
+});
+
+test('attempt budgets, backoff and failed-only manual retry retain cumulative attempts', { timeout }, async (t) => {
+  const f = await fixture(t);
+  await target(f);
+  await submit(f, 'provider-fails');
+  const [{ id }] = await f.rows();
+  const retryUrl = `/api/deliveries/${id}/retry`;
+  assert.deepEqual(await f.request('POST', retryUrl), {
+    status: 409, payload: { detail: 'only_failed_deliveries_can_retry' },
+  });
+  assert.equal((await f.unauthorized('POST', retryUrl)).status, 401);
+  assert.deepEqual(await f.request('POST', '/api/deliveries/unknown/retry'), {
+    status: 404, payload: { detail: 'delivery_not_found' },
+  });
+
+  f.providerStatus = 503;
+  const backoffs = [5, 10, 20, 40];
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    assert.equal((await f.scheduled()).outcome, 'ok');
+    const [row] = await f.rows();
+    assert.equal(row.attempts, attempt);
+    assert.equal(row.cycle_attempts, attempt);
+    assert.equal(row.last_error, 'http_503');
+    assert.equal(f.providerCalls.length, attempt);
+    if (attempt === 5) {
+      assert.equal(row.status, 'failed');
+      assert.equal(row.completed_at, f.now);
+    } else {
+      assert.equal(row.status, 'retry');
+      assert.equal(row.available_at, f.now + backoffs[attempt - 1]);
+      f.now = row.available_at - 1;
+      assert.equal((await f.scheduled()).outcome, 'ok');
+      assert.equal(f.providerCalls.length, attempt);
+      f.now = row.available_at;
+    }
+  }
+
+  const retries = await Promise.all([f.request('POST', retryUrl), f.request('POST', retryUrl)]);
+  assert.deepEqual(retries.map(({ status }) => status).sort(), [200, 409]);
+  const retried = retries.find(({ status }) => status === 200);
+  assert.equal(retried.status, 200);
+  assert.equal(retried.payload.status, 'pending');
+  assert.equal(retried.payload.attempts, 5);
+  assert.equal(retried.payload.cycle_attempts, 0);
+  assert.equal('lease_token' in retried.payload, false);
+  assert.equal('lease_expires_at' in retried.payload, false);
+  const [pending] = await f.rows();
+  assert.equal(pending.completed_at, null);
+  assert.equal(pending.status, 'pending');
+  f.providerStatus = 204;
+  assert.equal((await f.scheduled()).outcome, 'ok');
+  const [sent] = await f.rows();
+  assert.equal(sent.status, 'sent');
+  assert.equal(sent.attempts, 6);
+  assert.equal(sent.cycle_attempts, 1);
+  assert.equal((await f.request('POST', retryUrl)).status, 409);
+  t.diagnostic(JSON.stringify({ backoffSeconds: backoffs, terminalAttempts: 5,
+    concurrentRetries: retries.map(({ status }) => status).sort(),
+    afterRetry: { status: sent.status, total: sent.attempts, cycle: sent.cycle_attempts } }));
+});
+
+test('manual cleanup removes only fully successful messages older than retention', { timeout }, async (t) => {
+  const f = await fixture(t);
+  const first = await target(f);
+  const other = await target(f, 'other');
+  const old = await submit(f, 'all-old', [first, other]);
+  const failed = await submit(f, 'mixed-failure', [first, other]);
+  const pending = await submit(f, 'mixed-pending', [first, other]);
+  const recent = await submit(f, 'recent', [first]);
+  const atCutoff = await submit(f, 'at-cutoff', [first]);
+  f.now += retentionSeconds;
+  const cutoff = f.now - retentionSeconds;
+  const setStatus = (status, completed, message, targetId) => f.db.prepare(`
+    UPDATE deliveries SET status = ?1, completed_at = ?2
+    WHERE message_id = ?3 AND (?4 IS NULL OR target_id = ?4)
+  `).bind(status, completed, message, targetId);
+  await f.db.batch([
+    setStatus('sent', cutoff - 1, old, null),
+    setStatus('sent', cutoff - 1, failed, first),
+    setStatus('failed', cutoff - 1, failed, other),
+    setStatus('sent', cutoff - 1, pending, first),
+    setStatus('sent', f.now, recent, first),
+    setStatus('sent', cutoff, atCutoff, first),
+  ]);
+  assert.equal((await f.unauthorized('POST', '/api/cleanup')).status, 401);
+  const cleanup = await f.request('POST', '/api/cleanup');
+  assert.deepEqual(cleanup, { status: 200, payload: { deleted: 1 } });
+  const retained = (await f.rows()).map(({ body, status }) => `${body}:${status}`).sort();
+  assert.deepEqual(retained, [
+    'at-cutoff:sent', 'mixed-failure:failed', 'mixed-failure:sent',
+    'mixed-pending:pending', 'mixed-pending:sent', 'recent:sent',
+  ]);
+  assert.equal(await f.db.prepare('SELECT COUNT(*) AS total FROM messages').first('total'), 4);
+  assert.equal(await f.db.prepare('SELECT COUNT(*) AS total FROM routing_decisions').first('total'), 4);
+  assert.equal((await f.request('POST', '/api/cleanup')).payload.deleted, 0);
+  t.diagnostic(JSON.stringify({ cleanup, retained, retainedRoutingDecisions: 4 }));
+});
+
+test('empty scans are healthy; stale scheduling and D1 failures report different health', { timeout }, async (t) => {
+  const f = await fixture(t);
+  const notScanned = await f.request('GET', '/health');
+  assert.equal(notScanned.status, 503);
+  assert.equal(notScanned.payload.database, 'connected');
+  assert.deepEqual(notScanned.payload.scheduler, { status: 'not_scanned', last_success_at: null, due_count: 0 });
+
+  assert.equal((await f.scheduled()).outcome, 'ok');
+  const active = await f.request('GET', '/health');
+  assert.equal(active.status, 200);
+  assert.equal(active.payload.scheduler.status, 'active');
+  assert.equal(Date.parse(active.payload.scheduler.last_success_at), f.now * 1000);
+  assert.equal(active.payload.scheduler.due_count, 0);
+  assert.equal(f.providerCalls.length, 0);
+
+  await target(f);
+  await submit(f, 'due-for-health');
+  f.now += 181;
+  const stale = await f.request('GET', '/health');
+  assert.equal(stale.status, 503);
+  assert.equal(stale.payload.database, 'connected');
+  assert.equal(stale.payload.scheduler.status, 'stale');
+  assert.equal(stale.payload.scheduler.due_count, 1);
+  await f.db.prepare('DROP TABLE delivery_scan_state').run();
+  const unavailable = await f.request('GET', '/health');
+  assert.equal(unavailable.status, 503);
+  assert.equal(unavailable.payload.database, 'unavailable');
+  t.diagnostic(JSON.stringify({ notScanned, active, stale, unavailable }));
+});
+
+test('wrong encryption key cannot claim tasks or advance scan health', { timeout }, async (t) => {
+  const f = await fixture(t, { alternateKey: true });
+  await target(f);
+  await submit(f, 'waiting-for-correct-key');
+  const unclaimed = await f.rows();
+  const dns = f.dnsCalls;
+  const wrongKey = await f.wrongKeyScan();
+  assert.equal(wrongKey.outcome, 'exception');
+  assert.deepEqual(await f.rows(), unclaimed);
+  assert.equal(unclaimed[0].status, 'pending');
+  assert.equal(unclaimed[0].attempts, 0);
+  assert.equal(f.dnsCalls, dns);
+  assert.equal(f.providerCalls.length, 0);
+  assert.equal(await f.scanMarker(), null);
+
+  assert.equal((await f.scheduled()).outcome, 'ok');
+  assert.equal((await f.rows())[0].status, 'sent');
+  t.diagnostic(JSON.stringify({ wrongKey: wrongKey.outcome, unchanged: { status: 'pending', attempts: 0 },
+    dnsRequestsBeforeClaim: 0, providerRequestsBeforeClaim: 0, validScan: 'sent' }));
+});
+
+test('unsupported legacy destinations keep their original receipts and fail without sending', { timeout }, async (t) => {
+  const f = await fixture(t);
+  const original = await target(f);
+  const message = await submit(f, 'legacy-pending', [original]);
+  // Model an existing phase-two target from before the egress policy change.
+  const ciphertext = await f.encrypt({ server_base_url: 'https://provider.example:8443/ntfy', topic: 'alerts' });
+  await f.db.prepare('UPDATE targets SET config_encrypted = ?, egress_policy = 0 WHERE id = ?')
+    .bind(ciphertext, original).run();
+  await target(f, 'other');
+  const dns = f.dnsCalls;
+  const [delivery] = await f.rows();
+  const scanned = await f.scheduled();
+  assert.equal(scanned.outcome, 'ok');
+  const [failed] = await f.rows();
+  assert.equal(failed.id, delivery.id);
+  assert.equal(failed.message_id, message);
+  assert.equal(failed.target_id, original);
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.last_error, 'unsupported_target');
+  assert.equal(failed.attempts, 1);
+  assert.equal(f.providerCalls.length, 0);
+  assert.equal(f.dnsCalls, dns);
+  assert.deepEqual(await f.db.prepare('SELECT config_encrypted FROM targets WHERE id = ?').bind(original).first(), {
+    config_encrypted: ciphertext,
+  });
+  assert.equal(await f.db.prepare('SELECT COUNT(*) AS count FROM routing_decisions WHERE message_id = ?')
+    .bind(message).first('count'), 1);
+  t.diagnostic(JSON.stringify({ scheduled: scanned.outcome, retained: { message: 1, decision: 1,
+    delivery: failed.status, originalTarget: true }, error: failed.last_error, providerRequests: 0 }));
+});

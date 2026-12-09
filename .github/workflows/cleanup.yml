@@ -21,19 +21,3 @@ jobs:
           keep_minimum_runs: 3
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-  cleanup-untagged:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      packages: write
-    steps:
-      - name: Delete untagged backend package versions
-        uses: actions/delete-package-versions@v5
-        with:
-          owner: ${{ github.repository_owner }}
-          package-type: container
-          package-name: ${{ github.event.repository.name }}-backend
-          delete-only-untagged-versions: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

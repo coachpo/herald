@@ -26,15 +26,8 @@ export async function api<T>(
   if (!response.ok) {
     let message = `Request failed (${response.status})`;
     try {
-      const data: { detail?: unknown; message?: string } =
-        await response.json();
-      if (typeof data.detail === "string") message = data.detail;
-      else if (typeof data.message === "string") message = data.message;
-      else if (Array.isArray(data.detail)) {
-        message = data.detail
-          .map((item: { msg?: string }) => item.msg ?? "Invalid input")
-          .join("; ");
-      }
+      const data: { detail?: unknown } | null = await response.json();
+      if (typeof data?.detail === "string") message = data.detail;
     } catch {
       /* Keep the HTTP status if an intermediary returns non-JSON. */
     }

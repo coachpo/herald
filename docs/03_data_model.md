@@ -1,22 +1,18 @@
 # Data model
 
-The local `herald.sqlite3` uses schema version 2 and contains four application tables:
+The [D1 migrations](../worker/migrations/) define the schema. They initialize an empty D1 database and advance existing Worker databases in order. The initial routing configuration is revision `0` with no rules. They do not import data from older runtimes. See [Operations](07_operations.md) for migration and recovery.
 
-| Table | Purpose |
+| Record | Purpose |
 | --- | --- |
-| `targets` | Provider kind/name, encrypted configuration, enabled/default flags |
-| `messages` | Durable message content, request fingerprint/idempotency key, creation time, nullable `routing_decision_json` |
-| `deliveries` | One target/message job, state, total/cycle attempts, due/completion times, sanitized last error |
-| `routing_config` | Singleton row (`id=1`) with non-null revision and complete `rules_json`; initially revision 0 and `[]` |
+| `messages` | Full message, receipt time, optional unique idempotency key, and normalized request fingerprint |
+| `routing_decisions` | Recorded selection mode, rule revision, and matched rule IDs, stored separately from message content |
+| `deliveries` | One job per selected target, with its receipt-time name and kind, status, lease, attempts, and sanitized failure code |
+| `targets`, `target_config_key` | Target configuration encrypted at rest and the fingerprint used to check the matching key |
+| `routing_config` | Complete ordered rules with the public revision and a separate internal configuration epoch |
+| `delivery_scan_state` | Timestamp of the most recent successful scan, including empty scans |
 
-A message, its routing decision, and its selected delivery rows are created in one transaction. The selected jobs remain durable after the receipt response. Each delivery keeps its own state, so a successful target is not resent when another target fails. Routing configuration updates validate the revision and all target references in one write transaction before replacing the full array and incrementing the revision, including when clearing rules.
+A receipt commits the message, decision, and all selected jobs together. The saved target set is authoritative for delivery and retry. A routing decision preserves matched rule order, but does not copy the rules or target configurations. A replay uses the original message record while it exists. Message history lists only previews and counts; details expose full content and the recorded decision without exposing fingerprints or lease internals.
 
-Read APIs expose parsed `routing_decision`, not the raw JSON column. Its `mode` is `explicit`, `rules`, or `defaults`; `rules_revision` is null for explicit selection and the read configuration version for automatic selection. `matched_rule_ids` preserves matching rule order and is empty for explicit/default selection. Messages predating the migration expose `routing_decision: null`. Decisions do not copy rule bodies, message content, or target configurations and are not a complete historical rule audit. Existing deliveries remain the source of the actual target set; retries do not recompute routing.
+Delivery states are `pending`, `sending`, `retry`, `sent`, and `failed`. Only the holder of a current, unexpired lease can finish a `sending` job. If it expires, the job is recoverable within its remaining attempt budget. Manual retry only reopens `failed` and resets the cycle count, not the lifetime attempt count. Successful deliveries do not retry when another target fails.
 
-States are `pending`, `sending`, `retry`, `sent`, and `failed`. A retryable failure enters `retry` and schedules the next attempt; after the cycle limit, a delivery is `failed`. Only `failed` can be manually retried. The next cycle resets its cycle attempt counter while retaining total attempts. Startup recovers interrupted `sending` work, which may duplicate an external send.
-
-Targets with unfinished delivery work or any rule reference cannot be deleted. Disabled rules still retain their references, so remove those references before deleting a target. Rule references are checked by Store from the JSON configuration inside the deletion transaction, without a separate join table. Successful history remains inspectable after permitted target deletion. No API deletes pending or failed messages. Cleanup removes a message and its deliveries only when every delivery is successful and the latest completion is older than the configured retention period (default 30 days).
-
-Fresh databases initialize directly at v2. Existing v1 stores migrate in one transaction: add the routing singleton and nullable decision column, seed the empty configuration, and set `PRAGMA user_version=2`. A failure rolls back DDL, initial data, and version together. Existing message IDs, fingerprints/idempotency keys, delivery states and counters, encrypted target configurations, foreign keys, and unique constraints are preserved. Reinitializing v2 does not reset routing. Higher unsupported schema versions are rejected; no downgrade migration is provided. Back up before upgrading; see [Operations](07_operations.md#schema-upgrades).
-
-SQLite uses WAL, synchronous FULL, foreign keys, and short transactions. The data directory also contains private `credentials.env` and a process lock. Keep the encryption key with a protected backup: restoring only the database cannot recover encrypted target credentials. See [Operations](07_operations.md#backup-and-restore).
+A target cannot be deleted while it has unfinished deliveries or is referenced by any rule, including a disabled rule. After an allowed deletion, successful delivery history retains the name and kind recorded at receipt but has a null target ID. Manual cleanup removes a message and its decision and jobs only if every delivery is `sent` and the most recent completion is older than the retention window. Pending and failed work is retained.

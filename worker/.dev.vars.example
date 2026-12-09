@@ -1,0 +1,4 @@
+# Local test values only. Generate a different random base64url value for each binding.
+HERALD_ADMIN_TOKEN=
+HERALD_INGEST_TOKEN=
+HERALD_ENCRYPTION_KEY=

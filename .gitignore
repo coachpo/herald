@@ -6,6 +6,7 @@
 .venv/
 __pycache__/
 *.pyc
+*.egg-info/
 .pytest_cache/
 
 node_modules/
@@ -19,7 +20,7 @@ dist/
 .evidence/
 .ruff_cache/
 
-# Private SQLite state, credentials, process lock, and backups.
+# Private data and existing local backups.
 /data/
 backups/
 *.sqlite3
