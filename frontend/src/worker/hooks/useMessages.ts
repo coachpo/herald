@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { api, ApiError, errorText } from "../../lib/api";
+import { usePolling } from "../../hooks/usePolling";
 import type { Message, MessagePage } from "../../lib/types";
 
 type Report = (error: unknown) => void;
@@ -68,40 +69,55 @@ function useRead<T>(token: string, path: string | null, report: Report, refresh:
 }
 
 const emptyPage: MessagePage = { messages: [], next_cursor: null };
+const historyPollMs = 4000;
 
-function usePolling(load: (background: boolean) => Promise<void>, active: boolean) {
-  useEffect(() => {
-    if (!active) return;
-    const interval = window.setInterval(() => void load(true), 4000);
-    return () => window.clearInterval(interval);
-  }, [active, load]);
+function useBackgroundRefresh(load: (background: boolean) => Promise<void>, active: boolean) {
+  const poll = useCallback(() => void load(true), [load]);
+  usePolling(poll, historyPollMs, active);
 }
 
-export function useMessages(token: string, report: Report, refresh: number) {
-  const [{ onlyFailed, cursors }, setHistory] = useState<{ onlyFailed: boolean; cursors: string[] }>({
-    onlyFailed: false,
-    cursors: [],
-  });
+/** Where the operator is in history; it outlives the view so a round trip keeps it. */
+export type HistoryView = {
+  readonly onlyFailed: boolean;
+  readonly cursors: readonly string[];
+  readonly selectedId: string | null;
+  readonly detailOpen: boolean;
+  /** The operator just opened this receipt, so its detail takes focus once loaded. */
+  readonly focusDetail: boolean;
+};
+
+export const latestHistory: HistoryView = {
+  onlyFailed: false, cursors: [], selectedId: null, detailOpen: false, focusDetail: false,
+};
+
+export function useMessages(
+  token: string,
+  report: Report,
+  refresh: number,
+  view: HistoryView,
+  setView: Dispatch<SetStateAction<HistoryView>>,
+) {
+  const { onlyFailed, cursors } = view;
   const before = cursors[cursors.length - 1];
   const query = new URLSearchParams({ limit: "50" });
   if (onlyFailed) query.set("delivery_status", "failed");
   if (before) query.set("before", before);
   const read = useRead<MessagePage>(token, `/messages?${query}`, report, refresh);
   const page = read.value ?? emptyPage;
-  usePolling(read.load, true);
+  useBackgroundRefresh(read.load, true);
 
   return {
     ...read,
     page,
     before,
     onlyFailed,
-    filter: (failed: boolean) => setHistory((previous) => failed === previous.onlyFailed
+    filter: (failed: boolean) => setView((previous) => failed === previous.onlyFailed
       ? previous
-      : { onlyFailed: failed, cursors: [] }),
-    newer: () => setHistory((previous) => ({ ...previous, cursors: previous.cursors.slice(0, -1) })),
+      : { ...previous, onlyFailed: failed, cursors: [] }),
+    newer: () => setView((previous) => ({ ...previous, cursors: previous.cursors.slice(0, -1) })),
     older: () => {
       const next = page.next_cursor;
-      if (next) setHistory((previous) => ({ ...previous, cursors: [...previous.cursors, next] }));
+      if (next) setView((previous) => ({ ...previous, cursors: [...previous.cursors, next] }));
     },
   };
 }
@@ -111,6 +127,6 @@ export function useMessageDetail(token: string, id: string | null, report: Repor
   // Attempts and retry times can change without changing the summary counts.
   const hasActiveDelivery = read.value?.deliveries.some(({ status }) =>
     status === "pending" || status === "sending" || status === "retry");
-  usePolling(read.load, hasActiveDelivery === true);
+  useBackgroundRefresh(read.load, hasActiveDelivery === true);
   return read;
 }

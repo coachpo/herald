@@ -419,14 +419,27 @@ export async function handleRequest(
   services: Services,
   tokens: { admin?: string; ingest?: string },
 ): Promise<Response> {
+  const response = await routeRequest(request, services, tokens);
+  if (request.method !== "HEAD") return response;
+  // HEAD runs the GET route, including its authentication, and drops the body.
+  await response.body?.cancel();
+  return new Response(null, { status: response.status, statusText: response.statusText, headers: response.headers });
+}
+
+async function routeRequest(
+  request: Request,
+  services: Services,
+  tokens: { admin?: string; ingest?: string },
+): Promise<Response> {
   try {
     const path = new URL(request.url).pathname;
+    const method = request.method === "HEAD" ? "GET" : request.method;
     const allowed: string[] = [];
     for (const route of routes) {
       const resourceId = routeResourceId(route.path, path);
       if (resourceId === null) continue;
-      if (request.method !== route.method) {
-        allowed.push(route.method);
+      if (method !== route.method) {
+        allowed.push(...(route.method === "GET" ? ["GET", "HEAD"] : [route.method]));
         continue;
       }
       if (route.scope) await requireToken(request, tokens[route.scope]);

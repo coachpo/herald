@@ -22,6 +22,7 @@ export function Modal({ title, onClose, children, busy = false }: ModalProps) {
       document.body.style.overflow = oldOverflow;
       if (
         previous instanceof HTMLElement &&
+        previous !== document.body &&
         previous.isConnected &&
         !previous.matches(":disabled")
       )

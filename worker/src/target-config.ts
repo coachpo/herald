@@ -5,6 +5,8 @@ export type TargetKind = "bark" | "ntfy" | "mqtt" | "gotify";
 export type TargetConfig = Record<string, string | number | boolean>;
 
 const secretFields = ["device_key", "access_token", "app_token", "password"];
+// ntfy rejects longer topics when it receives the message.
+const ntfyTopicMaxLength = 64;
 const allowedFields: Record<Exclude<TargetKind, "mqtt">, readonly string[]> = {
   bark: ["server_base_url", "device_key"],
   ntfy: ["server_base_url", "topic", "access_token"],
@@ -13,10 +15,6 @@ const allowedFields: Record<Exclude<TargetKind, "mqtt">, readonly string[]> = {
 
 function configError(field: string, code: string): never {
   throw new ApiError("validation_error", 422, [{ field, code }]);
-}
-
-function destinationError(): never {
-  return configError("", "value_error");
 }
 
 function stringField(config: Record<string, unknown>, field: string, optional: true): string | undefined;
@@ -164,26 +162,34 @@ export async function normalizeTargetConfig(
   const resolved = parseTargetUrl(baseUrl);
   if ("error" in resolved) {
     if (resolved.error === "unsupported_target") throw new ApiError("unsupported_target", 422);
-    destinationError();
+    configError("config.server_base_url", "value_error");
   }
   const result: TargetConfig = { server_base_url: baseUrl.replace(/\/+$/, "") };
+  // Bark and ntfy also accept a device key or topic in the URL path. A copied
+  // topic or device URL therefore reaches a different publish endpoint, which
+  // answers 2xx while showing the wrong text, so reject it before saving.
+  const segments = resolved.url.pathname.split("/").filter(Boolean);
   if (kind === "bark") {
     result.device_key = stringField(config, "device_key");
+    if (segments.includes(result.device_key)) configError("config.server_base_url", "contains_device_key");
   } else if (kind === "ntfy") {
     const topic = stringField(config, "topic");
     const token = stringField(config, "access_token", true);
-    if (!/^[A-Za-z0-9_-]+$/.test(topic) || (token && /[\r\n]/.test(token))) configError("", "value_error");
+    if (!/^[A-Za-z0-9_-]+$/.test(topic)) configError("config.topic", "value_error");
+    if (topic.length > ntfyTopicMaxLength) configError("config.topic", "string_too_long");
+    if (token && /[\r\n]/.test(token)) configError("config.access_token", "value_error");
+    if (segments.at(-1) === topic) configError("config.server_base_url", "contains_topic");
     result.topic = topic;
     if (token !== undefined) result.access_token = token;
   } else {
     const token = stringField(config, "app_token");
-    if (/[\r\n]/.test(token)) configError("", "value_error");
+    if (/[\r\n]/.test(token)) configError("config.app_token", "value_error");
     result.app_token = token;
   }
   try {
     await assertPublicHost(resolved.url.hostname, AbortSignal.timeout(5_000));
   } catch {
-    destinationError();
+    configError("config.server_base_url", "destination_blocked");
   }
   return result;
 }

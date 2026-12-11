@@ -6,7 +6,7 @@ Supply the three [Worker secrets](07_operations.md#credentials) through bindings
 
 Target configurations use AES-GCM in D1; read responses omit secret fields. Message bodies, target names, routing decisions, and history are not encrypted by the application. Restrict access to D1, its recovery data, and the key. Logs and errors must not contain tokens, decrypted configuration, payloads, or credential-bearing URLs. The provider client does not retain response bodies.
 
-The dashboard sends same-origin requests with cookies omitted. It retains the management token in session storage only and clears it on disconnect or `401`; it renders received messages as text, never HTML. The session, settings, and history GET responses use `Cache-Control: no-store`.
+The dashboard sends same-origin requests with cookies omitted. It retains the management token in session storage only and clears it on disconnect or `401`; if the browser blocks site storage, the token stays in the page's memory until it reloads and never falls back to local storage. It renders received messages as text, never HTML. The session, settings, and history GET responses use `Cache-Control: no-store`. The dashboard's scheduler status reads the public `/health` route without the management token.
 
 ## Outbound destinations
 

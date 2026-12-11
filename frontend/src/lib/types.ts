@@ -68,3 +68,16 @@ export type Settings = {
   max_attempts: number;
   delivery_timeout: number;
 };
+export type SchedulerHealth = {
+  status: "active" | "not_scanned" | "stale";
+  last_success_at: string | null;
+  due_count: number;
+};
+export type Health =
+  | {
+      status: "ok" | "degraded";
+      database: "connected";
+      version: string;
+      scheduler: SchedulerHealth;
+    }
+  | { status: "degraded"; database: "unavailable" };

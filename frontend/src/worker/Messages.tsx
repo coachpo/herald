@@ -1,16 +1,20 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { useMessageDetail, useMessages } from "./hooks/useMessages";
-import { api, errorText } from "../lib/api";
+import { useEffect, useRef, useState, useSyncExternalStore, type Dispatch, type SetStateAction } from "react";
+import { useMessageDetail, useMessages, type HistoryView } from "./hooks/useMessages";
+import { api, ApiError, errorText } from "../lib/api";
 import { dateTime, deliverySummary } from "../lib/presentation";
 import { MessageDetail } from "./components/MessageDetail";
+import { SchedulerNotice, schedulerNeedsNotice } from "./components/SchedulerNotice";
+import type { HealthState } from "./hooks/useHealth";
 import { Feedback } from "../components/Feedback";
 import { Icon } from "../components/Icon";
 
 interface MessagesProps {
   readonly token: string;
   readonly report: (error: unknown) => void;
+  readonly health: HealthState;
+  readonly view: HistoryView;
+  readonly setView: Dispatch<SetStateAction<HistoryView>>;
   readonly onCompose: () => void;
-  readonly receiptId: string | null;
 }
 
 const compactQuery = "(max-width: 1100px)";
@@ -24,11 +28,14 @@ function subscribeLayout(change: () => void) {
 export function Messages({
   token,
   report,
+  health,
+  view,
+  setView,
   onCompose,
-  receiptId,
 }: MessagesProps) {
-  const [selectedId, setSelectedId] = useState(receiptId);
-  const [detailOpen, setDetailOpen] = useState(receiptId !== null);
+  const { selectedId, detailOpen } = view;
+  const select = (id: string | null, open: boolean) =>
+    setView((previous) => ({ ...previous, selectedId: id, detailOpen: open, focusDetail: open }));
   const compact = useSyncExternalStore(subscribeLayout, isCompact);
   const listScroll = useRef(0);
   const selectedButton = useRef<HTMLButtonElement | null>(null);
@@ -37,7 +44,7 @@ export function Messages({
   const [retryError, setRetryError] = useState("");
   const [retrying, setRetrying] = useState<string | null>(null);
   const retryRequest = useRef<AbortController | null>(null);
-  const history = useMessages(token, report, refresh);
+  const history = useMessages(token, report, refresh, view, setView);
   const { page, onlyFailed, loading, error, refreshing, updatedAt } = history;
   const currentId = selectedId ?? page.messages[0]?.id ?? null;
   const detailId = !compact || detailOpen ? currentId : null;
@@ -58,11 +65,19 @@ export function Messages({
   }, [detailId, stamp, onlyFailed, loadDetail]);
 
   useEffect(() => () => retryRequest.current?.abort(), []);
+  // A new receipt opens this view; check at once whether scans will pick it up.
+  const { reload: reloadHealth } = health;
+  useEffect(() => reloadHealth(), [reloadHealth]);
+  // While the warning shows, recheck with each history update so it clears in step.
+  const warning = schedulerNeedsNotice(health.health);
+  useEffect(() => {
+    if (warning && updatedAt) reloadHealth();
+  }, [warning, updatedAt, reloadHealth]);
 
   const retry = async (id: string) => {
     if (retryRequest.current) return;
     // Keep an automatically selected detail visible if retry removes its row.
-    if (onlyFailed) setSelectedId(detailId);
+    if (onlyFailed) setView((previous) => ({ ...previous, selectedId: detailId }));
     const controller = new AbortController();
     retryRequest.current = controller;
     setRetrying(id);
@@ -77,9 +92,22 @@ export function Messages({
       setNotice("Failed delivery queued for another attempt. This is not yet a successful delivery.");
       // Re-read the current page and selection, not the ones at button press.
       setRefresh((value) => value + 1);
+      // The delivery is due again; show at once whether a scan will pick it up.
+      reloadHealth();
+      // Its retry button goes away once it is queued; keep focus on the delivery.
+      document.getElementById(`delivery-${id}`)?.focus();
     } catch (failure) {
       if (controller.signal.aborted) return;
-      setRetryError(errorText(failure));
+      const changed = failure instanceof ApiError && failure.message === "only_failed_deliveries_can_retry";
+      setRetryError(changed
+        ? "This delivery is no longer failed, so there is nothing to retry. Its current state is shown below."
+        : failure instanceof ApiError && failure.message === "delivery_not_found"
+          ? "This delivery no longer exists."
+          : errorText(failure));
+      // Another session or the scheduler changed it; show where it is now.
+      if (changed) setRefresh((value) => value + 1);
+      // Refocus the button once it is enabled again, or the delivery if it is no longer failed.
+      requestAnimationFrame(() => document.getElementById(changed ? `delivery-${id}` : `retry-${id}`)?.focus());
       report(failure);
     } finally {
       if (!controller.signal.aborted) {
@@ -88,10 +116,7 @@ export function Messages({
       }
     }
   };
-  const resetSelection = () => {
-    setSelectedId(null);
-    setDetailOpen(false);
-  };
+  const resetSelection = () => select(null, false);
   const filter = (failed: boolean) => {
     if (onlyFailed === failed) return;
     history.filter(failed);
@@ -100,9 +125,10 @@ export function Messages({
   const reload = () => {
     void history.load();
     void loadDetail();
+    reloadHealth();
   };
   const back = () => {
-    setDetailOpen(false);
+    setView((previous) => ({ ...previous, detailOpen: false }));
     requestAnimationFrame(() => {
       window.scrollTo({ top: listScroll.current });
       (selectedButton.current ?? document.querySelector<HTMLElement>("main h1"))
@@ -156,8 +182,7 @@ export function Messages({
         aria-pressed={currentId === message.id}
         onClick={() => {
           listScroll.current = window.scrollY;
-          setSelectedId(message.id);
-          setDetailOpen(true);
+          select(message.id, true);
           if (compact) window.scrollTo({ top: 0 });
         }}
       >
@@ -242,6 +267,7 @@ export function Messages({
           {updatedAt ? ` Last updated ${updatedAt.toLocaleTimeString()}.` : ""}
         </Feedback>
       )}
+      <SchedulerNotice health={health.health} />
       {notice && <Feedback tone="info">{notice}</Feedback>}
       {retryError && <Feedback tone="error">Couldn’t retry the delivery. {retryError}</Feedback>}
       {page.messages.length > 0 || detailId !== null ? (
@@ -255,6 +281,7 @@ export function Messages({
               message={detail.value}
               error={detail.error}
               opened={detailOpen}
+              autoFocus={view.focusDetail}
               onBack={back}
               onReload={() => void loadDetail()}
               retrying={retrying}

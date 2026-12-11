@@ -313,6 +313,16 @@
 .modal-content > .feedback {
   margin-top: 16px;
 }
+/* Clear the sticky dialog heading when an error scrolls into view. */
+.modal .form-error {
+  scroll-margin-top: 96px;
+}
+.impact-rules {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding-left: 20px;
+}
 .form-section {
   display: grid;
   gap: 16px;

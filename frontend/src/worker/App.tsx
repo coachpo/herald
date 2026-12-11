@@ -1,5 +1,8 @@
 import { useRef, useState } from "react";
 import { useSession } from "./hooks/useSession";
+import { useHealth } from "./hooks/useHealth";
+import { emptyComposer, type ComposerState } from "./hooks/useComposer";
+import { latestHistory, type HistoryView } from "./hooks/useMessages";
 import { useTheme } from "../hooks/useTheme";
 import { useRouting } from "../hooks/useRouting";
 import { Messages } from "./Messages";
@@ -25,15 +28,21 @@ interface WorkspaceProps {
 
 function Workspace({ session }: WorkspaceProps) {
   const routing = useRouting(session.token, session.report);
-  const [location, setLocation] = useState<{ view: View; receiptId: string | null; version: number }>({
-    view: "messages", receiptId: null, version: 0,
-  });
+  const health = useHealth();
+  // Drafts and history position survive moving between views until disconnect.
+  const [composer, setComposer] = useState<ComposerState>(emptyComposer);
+  const [history, setHistory] = useState<HistoryView>(latestHistory);
+  const [location, setLocation] = useState<{ view: View; version: number }>({ view: "messages", version: 0 });
   const currentVersion = useRef(0);
-  const { view, receiptId, version } = location;
+  const { view, version } = location;
   const navigate = (next: View, receipt: string | null = null) => {
     if (view === next || currentVersion.current !== version) return;
     const nextVersion = ++currentVersion.current;
-    setLocation({ view: next, receiptId: receipt, version: nextVersion });
+    // A new receipt opens on the latest history, not on a filtered or older page.
+    if (receipt) setHistory({ ...latestHistory, selectedId: receipt, detailOpen: true, focusDetail: true });
+    // Returning to a kept receipt focuses the page heading once, not the detail again.
+    else if (next === "messages") setHistory((previous) => ({ ...previous, focusDetail: false }));
+    setLocation({ view: next, version: nextVersion });
     window.scrollTo({ top: 0 });
     if (!receipt) {
       requestAnimationFrame(() => {
@@ -68,13 +77,18 @@ function Workspace({ session }: WorkspaceProps) {
           <Messages
             token={session.token}
             report={session.report}
+            health={health}
+            view={history}
+            setView={setHistory}
             onCompose={() => navigate("send")}
-            receiptId={receiptId}
           />
         ) : view === "send" ? (
           <SendMessage
             token={session.token}
             targets={session.targets}
+            draft={composer}
+            setDraft={setComposer}
+            reloadTargets={session.reloadTargets}
             loading={session.resourcesLoading}
             report={session.report}
             onTargets={() => navigate("targets")}
@@ -94,6 +108,7 @@ function Workspace({ session }: WorkspaceProps) {
           <Connection
             token={session.token}
             settings={session.settings}
+            health={health}
             report={session.report}
             onDisconnect={session.disconnect}
           />

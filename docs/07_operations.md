@@ -30,7 +30,7 @@ Edit rules in Targets or through the revisioned [management API](04_api_spec.md#
 
 ## Delivery and recovery
 
-The configured Cron schedule is once per minute UTC. On an empty local database, explicitly trigger the scheduled handler before checking health (use the actual server port):
+The configured Cron schedule runs a scan once per minute UTC in a deployed Worker. The local development server does not run Cron Triggers: trigger the scheduled handler explicitly for each scan, including each retry, and before checking health on an empty database (use the actual server port):
 
 ```sh
 curl 'http://127.0.0.1:5173/cdn-cgi/local/scheduled?format=json'
@@ -38,6 +38,8 @@ curl --fail-with-body 'http://127.0.0.1:5173/health'
 ```
 
 A successful scan records a heartbeat even with no deliveries. `/health` returns `503` when D1 is unavailable, or reports a connected database with a missing or stale scheduler heartbeat. When the scheduler is healthy, check the due count and delivery details separately: scheduler health does not prove a provider accepted a message.
+
+The dashboard reads `/health` without credentials. **Connection** shows the scheduler status, the last successful scan, and the due count; **Messages** warns while deliveries are due and the heartbeat is missing or stale.
 
 A result-write failure stops further claims in that scan. Outstanding leases can be recovered after expiry; an unknown commit result is resolved from the durable state, not assumed to be a rollback. A provider might accept an attempt before its result is recorded. Keep a stable idempotency key when retrying a receipt; provider effects may still repeat.
 

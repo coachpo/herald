@@ -432,9 +432,33 @@ test('target management encrypts credentials and enforces references and DNS pol
     request('POST', targets, { ...bark, config: { ...config, server_base_url: `https://user:${deviceKey}@public.example/path` } }),
     request('POST', targets, { ...bark, config: { ...config, unexpected: deviceKey } }),
   ]);
-  assert.ok(invalid.every(({ status }) => status === 422));
+  assert.deepEqual(invalid.map(({ status, payload }) => [status, payload.errors]), [
+    [422, [{ field: 'config.server_base_url', code: 'destination_blocked' }]],
+    [422, [{ field: 'config.server_base_url', code: 'destination_blocked' }]],
+    [422, [{ field: 'config.server_base_url', code: 'value_error' }]],
+    [422, [{ field: 'config', code: 'extra_forbidden' }]],
+  ]);
   assert.equal(JSON.stringify(invalid).includes(deviceKey), false);
+  // Copied device or topic URLs reach another publish endpoint that still answers 2xx.
+  // The PUT omits the device key, so the check must use the preserved secret.
+  const copiedUrls = await Promise.all([
+    request('POST', targets, { ...ntfy('topic URL'), config: { server_base_url: 'https://public.example/alerts/', topic: 'alerts' } }),
+    request('POST', targets, { ...bark, config: { ...config, server_base_url: `https://public.example/${deviceKey}` } }),
+    request('PUT', url, { ...bark, config: { server_base_url: `https://public.example/path/${deviceKey}/` } }),
+    request('POST', targets, { ...ntfy('long topic'), config: { server_base_url: 'https://public.example', topic: 'a'.repeat(65) } }),
+    request('POST', targets, { ...ntfy('topic text'), config: { server_base_url: 'https://public.example', topic: 'two words' } }),
+  ]);
+  assert.deepEqual(copiedUrls.map(({ status, payload }) => [status, payload.errors]), [
+    [422, [{ field: 'config.server_base_url', code: 'contains_topic' }]],
+    [422, [{ field: 'config.server_base_url', code: 'contains_device_key' }]],
+    [422, [{ field: 'config.server_base_url', code: 'contains_device_key' }]],
+    [422, [{ field: 'config.topic', code: 'string_too_long' }]],
+    [422, [{ field: 'config.topic', code: 'value_error' }]],
+  ]);
+  assert.equal(JSON.stringify(copiedUrls).includes(deviceKey), false);
   assert.deepEqual((await request('GET', targets)).payload, { targets: [preserved.payload] });
+  const longestTopic = await createTarget(request, { ...ntfy('longest topic'), config: { server_base_url: 'https://public.example/alerts', topic: 'a'.repeat(64) } });
+  assert.deepEqual(await request('DELETE', `${targets}/${longestTopic.id}`), { status: 204, payload: null });
 
   const temporary = await createTarget(request, {
     ...ntfy('temporary'), config: { server_base_url: 'http://ipv4-only.example:80', topic: 'alerts' },
@@ -688,4 +712,81 @@ test('one target database cannot be written with two different encryption keys',
   assert.ok(results[0].config_encrypted === saved.config_encrypted, 'the original ciphertext must not change');
   assert.deepEqual((await request('GET', targets)).payload, { targets: [created] });
   t.diagnostic(JSON.stringify({ rejectedCreate, rejectedKindChange, targets: results.length }));
+});
+
+test('malformed receipt and routing requests are rejected before anything is written', { timeout }, async (t) => {
+  const { base, request, totals } = await fixture(t);
+  await createTarget(request, ntfy('default', true));
+  const raw = async (method, path, body, contentType = 'application/json') => {
+    const response = await fetch(new URL(path, base), {
+      method,
+      headers: {
+        authorization: `Bearer ${path === ingest ? ingestToken : adminToken}`,
+        ...(contentType ? { 'content-type': contentType } : {}),
+      },
+      // fetch labels a string body text/plain; bytes keep the header absent.
+      body: contentType === null && typeof body === 'string' ? new TextEncoder().encode(body) : body,
+      signal: AbortSignal.any([t.signal, AbortSignal.timeout(timeout / 2)]),
+    });
+    return { status: response.status, payload: await response.json(), allow: response.headers.get('allow') };
+  };
+  const invalid = (...errors) => ({ status: 422, payload: { detail: 'validation_error', errors }, allow: null });
+  const cases = [
+    [ingest, '{"body":"x"}', 'text/plain', { status: 415, payload: { detail: 'application_json_required' }, allow: null }],
+    [ingest, '{"body":"x"}', null, { status: 415, payload: { detail: 'application_json_required' }, allow: null }],
+    [ingest, '{"body":', 'application/json', invalid({ field: 'body', code: 'json_invalid' })],
+    [ingest, '{"body":"x","priority":3.0}', 'application/json', invalid({ field: 'body.priority', code: 'invalid_type' })],
+    [messages, '{"body":"x","priority":1e0}', 'application/json; charset=utf-8', invalid({ field: 'body.priority', code: 'invalid_type' })],
+    [ingest, '{"body":"x","__proto__":{}}', 'application/json', invalid({ field: 'body', code: 'unrecognized_keys' })],
+    [ingest, '{"body":"\\ud800"}', 'application/json', invalid({ field: 'body', code: 'string_unicode' })],
+    [ingest, '{"body":"x","sender":"cron"}', 'application/json', invalid({ field: 'body', code: 'unrecognized_keys' })],
+    [ingest, '{"body":""}', 'application/json', invalid({ field: 'body.body', code: 'too_small' })],
+    [ingest, '{"body":"x","priority":6}', 'application/json', invalid({ field: 'body.priority', code: 'too_big' })],
+  ];
+  for (const [path, body, contentType, expected] of cases) {
+    assert.deepEqual(await raw('POST', path, body, contentType), expected, `${path} ${body}`);
+  }
+  assert.deepEqual(await totals(), zeroRows);
+
+  const routingCases = [
+    '{"revision":0.0,"rules":[]}',
+    '{"revision":0,"rules":[{"id":"r","all":[{"field":"priority","op":"gte","value":4.0}],"target_ids":["t"]}]}',
+    '{"revision":0,"rules":[{"id":"r","all":[],"target_ids":["t"]}]}',
+    '{"revision":0,"rules":[{"id":"r","all":[{"field":"body","op":"contains","value":"x"}],"target_ids":["t"]},{"id":"r","all":[{"field":"body","op":"contains","value":"y"}],"target_ids":["t"]}]}',
+  ];
+  for (const body of routingCases) {
+    const result = await raw('PUT', routing, body);
+    assert.equal(result.status, 422, body);
+    assert.equal(result.payload.detail, 'validation_error');
+  }
+  assert.deepEqual((await request('GET', routing)).payload, { revision: 0, rules: [] });
+
+  assert.deepEqual(await raw('DELETE', messages, undefined, null), {
+    status: 405, payload: { detail: 'Method Not Allowed' }, allow: 'POST, GET, HEAD',
+  });
+  // HEAD runs the GET route, so a management read still needs the management token.
+  const head = await fetch(new URL(messages, base), { method: 'HEAD', headers: { authorization: `Bearer ${ingestToken}` } });
+  assert.deepEqual([head.status, head.headers.get('www-authenticate'), await head.text()], [401, 'Bearer', '']);
+  assert.deepEqual(await raw('GET', ingest, undefined, null), {
+    status: 405, payload: { detail: 'Method Not Allowed' }, allow: 'POST',
+  });
+  t.diagnostic(`${cases.length} malformed receipts and ${routingCases.length} malformed routing writes stored nothing; wrong methods returned 405 with Allow.`);
+});
+
+test('an ntfy update keeps an omitted access token and removes an empty one', { timeout }, async (t) => {
+  const { request, db } = await fixture(t);
+  const token = randomBytes(16).toString('base64url');
+  const config = { server_base_url: 'https://public.example/prefix', topic: 'alerts' };
+  const created = await createTarget(request, { ...ntfy('protected'), config: { ...config, access_token: token } });
+  const saved = async () => decryptConfig(
+    await db.prepare('SELECT config_encrypted FROM targets WHERE id = ?').bind(created.id).first('config_encrypted'),
+    encryptionKey,
+  );
+  const update = (change) => request('PUT', `${targets}/${created.id}`, { ...ntfy('protected'), config: { ...config, ...change } });
+  assert.equal((await saved()).access_token, token);
+  assert.equal((await update({})).status, 200);
+  assert.equal((await saved()).access_token, token, 'omitting the token keeps it');
+  assert.equal((await update({ access_token: '' })).status, 200);
+  assert.ok(!(await saved()).access_token, 'an empty token removes it');
+  assert.equal(JSON.stringify((await request('GET', targets)).payload).includes(token), false);
 });

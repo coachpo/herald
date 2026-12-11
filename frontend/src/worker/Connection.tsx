@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import type { Settings } from "../lib/types";
+import type { Health, Settings } from "../lib/types";
 import { api, errorText } from "../lib/api";
+import { dateTime } from "../lib/presentation";
+import type { HealthState } from "./hooks/useHealth";
+import { schedulerCauses } from "./components/SchedulerNotice";
 import { Feedback } from "../components/Feedback";
 import { Modal } from "../components/Modal";
 import { Icon } from "../components/Icon";
@@ -8,13 +11,70 @@ import { Icon } from "../components/Icon";
 interface ConnectionProps {
   readonly token: string;
   readonly settings: Settings | null;
+  readonly health: HealthState;
   readonly onDisconnect: () => void;
   readonly report: (error: unknown) => void;
+}
+
+const schedulerStates = {
+  active: {
+    label: "Active",
+    tone: "sent",
+    detail: "A delivery scan completed recently. This doesn’t prove that a provider accepted or displayed a message; check each delivery’s result.",
+  },
+  not_scanned: {
+    label: "No scan yet",
+    tone: "pending",
+    detail: `No delivery scan has completed, so queued messages wait. ${schedulerCauses}`,
+  },
+  stale: {
+    label: "No recent scan",
+    tone: "pending",
+    detail: `No delivery scan has completed recently, so queued messages wait. ${schedulerCauses}`,
+  },
+} as const;
+
+function SchedulerStatus({ health, checkedAt }: { readonly health: Health; readonly checkedAt?: Date }) {
+  const checked = checkedAt && (
+    <p className="small muted">Checked at {checkedAt.toLocaleTimeString()}</p>
+  );
+  if (health.database === "unavailable") {
+    return (
+      <>
+        <p role="status">
+          <span className="status failed">Database unavailable</span>{" "}
+          Herald couldn’t reach its database, so it can’t accept or forward
+          messages.
+        </p>
+        {checked}
+      </>
+    );
+  }
+  const { status, last_success_at: lastScan, due_count: due } = health.scheduler;
+  const state = schedulerStates[status];
+  return (
+    <>
+      <p role="status">
+        <span className={`status ${state.tone}`}>{state.label}</span>
+      </p>
+      <p>
+        Last successful scan:{" "}
+        {lastScan ? <time dateTime={lastScan}>{dateTime(lastScan)}</time> : "none yet"}
+        <br />
+        Deliveries due now: {due}
+        <br />
+        Worker version: {health.version}
+      </p>
+      <p className="small muted">{state.detail}</p>
+      {checked}
+    </>
+  );
 }
 
 export function Connection({
   token,
   settings,
+  health,
   onDisconnect,
   report,
 }: ConnectionProps) {
@@ -91,6 +151,31 @@ export function Connection({
               </p>
             </>
           )}
+        </div>
+      </section>
+      <section className="settings-section">
+        <div>
+          <h2>Delivery scheduler</h2>
+          <p className="muted">
+            Scheduled scans forward queued messages and retry failed attempts.
+          </p>
+        </div>
+        <div className="settings-content">
+          {health.health ? (
+            <SchedulerStatus health={health.health} checkedAt={health.checkedAt} />
+          ) : !health.error ? (
+            <p role="status" className="muted">Checking the scheduler…</p>
+          ) : null}
+          {health.error && (
+            <Feedback tone="error">
+              Couldn’t check the scheduler. {health.error}
+            </Feedback>
+          )}
+          {/* Stays enabled so focus survives the check; a repeat press replaces it. */}
+          <button className="secondary" onClick={health.check} aria-disabled={health.checking || undefined}>
+            <Icon name="refresh" />
+            {health.checking ? "Checking…" : "Check again"}
+          </button>
         </div>
       </section>
       <section className="settings-section">

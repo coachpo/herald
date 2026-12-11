@@ -39,6 +39,8 @@ curl --fail-with-body -X POST http://127.0.0.1:5173/api/ingest \
 
 Use the port printed by the local server. An explicit `target_ids` list bypasses routing; otherwise Herald unions all matching rule targets and uses defaults only if no rule matches. A request using the same idempotency key and payload returns the original receipt even after routing changes. `201` means queued, not delivered.
 
+The local server does not run the Cron schedule, so queued deliveries wait until you trigger a scan with `curl 'http://127.0.0.1:5173/cdn-cgi/local/scheduled?format=json'`. Trigger another scan for each retry. While deliveries are due and no recent scan has completed, **Messages** shows a warning and **Connection** shows the scheduler status.
+
 ## Validate
 
 Run the [local validation commands](docs/07_operations.md#validation). Tests use disposable D1 databases, synthetic credentials, and controlled provider responses.

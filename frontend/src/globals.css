@@ -309,6 +309,12 @@ summary {
 .feedback.error > svg {
   color: var(--negative);
 }
+.feedback.warning {
+  background: var(--warning-bg);
+}
+.feedback.warning > svg {
+  color: var(--warning);
+}
 .feedback.success {
   background: var(--positive-bg);
 }

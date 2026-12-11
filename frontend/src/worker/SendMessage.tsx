@@ -1,11 +1,15 @@
+import { useEffect, type Dispatch, type SetStateAction } from "react";
 import type { Target } from "../lib/types";
-import { useComposer } from "./hooks/useComposer";
+import { useComposer, type ComposerState } from "./hooks/useComposer";
 import { Feedback } from "../components/Feedback";
 import { Icon } from "../components/Icon";
 
 interface SendMessageProps {
   readonly token: string;
   readonly targets: Target[];
+  readonly draft: ComposerState;
+  readonly setDraft: Dispatch<SetStateAction<ComposerState>>;
+  readonly reloadTargets: () => Promise<unknown>;
   readonly onStored: (id: string) => void;
   readonly onTargets: () => void;
   readonly report: (error: unknown) => void;
@@ -15,12 +19,19 @@ interface SendMessageProps {
 export function SendMessage({
   token,
   targets,
+  draft,
+  setDraft,
+  reloadTargets,
   onStored,
   onTargets,
   report,
   loading,
 }: SendMessageProps) {
-  const form = useComposer(token, targets, onStored, report);
+  const form = useComposer(token, targets, onStored, report, draft, setDraft);
+  // Offer the targets that exist now; another session may have changed them.
+  useEffect(() => {
+    reloadTargets().catch(report);
+  }, [reloadTargets, report]);
   return (
     <main id="main-content" className="compose-page">
       <div className="page-heading">

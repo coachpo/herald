@@ -39,6 +39,8 @@ curl --fail-with-body -X POST http://127.0.0.1:5173/api/ingest \
 
 端口以本地服务输出为准。显式提供 `target_ids` 时绕过路由；否则合并所有命中规则的目标，仅在零命中时回退到默认目标。即使规则改变，同一幂等键与相同请求仍返回原回执。`201` 表示入队，不代表已送达。
 
+本地服务不会按 Cron 计划运行扫描，已入队的投递会一直等待，直到用 `curl 'http://127.0.0.1:5173/cdn-cgi/local/scheduled?format=json'` 手动触发一次扫描；每次重试都需要再触发一次。有到期投递但近期没有完成扫描时，**Messages** 会显示提示，**Connection** 会显示调度器状态。
+
 ## 验证
 
 运行[本地验证命令](docs/07_operations.md#validation)。测试使用一次性 D1 数据库、合成凭据和受控提供方响应。

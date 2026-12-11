@@ -1,10 +1,33 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type Dispatch, type FormEvent, type SetStateAction } from "react";
 import { api, ApiError, errorText } from "../../lib/api";
 import { canSelectTarget } from "../lib/targetAvailability";
 import type { Target } from "../../lib/types";
 
 type Draft = { title: string; body: string; priority: number; target_ids: string[] | null };
 type Submission = { draft: Draft; key: string; unconfirmed: boolean };
+
+/** The draft outlives the form, so leaving the view keeps text and an unconfirmed receipt key. */
+export type ComposerState = {
+  readonly title: string;
+  readonly body: string;
+  readonly priority: number;
+  readonly explicit: boolean;
+  readonly selected: readonly string[];
+  readonly submission: Submission | null;
+  readonly error: string;
+};
+
+export const emptyComposer: ComposerState = {
+  title: "",
+  body: "",
+  priority: 3,
+  explicit: false,
+  selected: [],
+  submission: null,
+  error: "",
+};
+
+const unconfirmedText = "Storage wasn’t confirmed. Submit this draft unchanged to retry without queuing a duplicate.";
 
 function sameDraft(a: Draft, b: Draft): boolean {
   return a.title === b.title && a.body === b.body && a.priority === b.priority &&
@@ -17,18 +40,15 @@ export function useComposer(
   targets: Target[],
   onStored: (id: string) => void,
   report: (error: unknown) => void,
+  state: ComposerState,
+  setState: Dispatch<SetStateAction<ComposerState>>,
 ) {
-  const [title, setTitle] = useState("");
-  const [body, setBody] = useState("");
-  const [priority, setPriority] = useState(3);
-  const [explicit, setExplicit] = useState(false);
-  const [selected, setSelected] = useState<string[]>([]);
+  const { title, body, priority, explicit, selected, submission, error } = state;
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [submission, setSubmission] = useState<Submission | null>(null);
   const request = useRef<AbortController | null>(null);
   useEffect(() => () => request.current?.abort(), []);
 
+  const update = (change: Partial<ComposerState>) => setState((current) => ({ ...current, ...change }));
   const available = targets.filter(canSelectTarget);
   const unavailableIds = selected.filter((id) =>
     !available.some((target) => target.id === id),
@@ -46,7 +66,7 @@ export function useComposer(
     const controller = new AbortController();
     request.current = controller;
     setBusy(true);
-    setError("");
+    update({ error: "" });
     let messageId: string;
     try {
       const response = await api<unknown>(
@@ -66,15 +86,27 @@ export function useComposer(
       }
       messageId = response.message_id;
     } catch (failure) {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted) {
+        // Leaving the form cancels the request, but it may already have committed.
+        update({ submission: { draft, key, unconfirmed: true }, error: unconfirmedText });
+        return;
+      }
       const unconfirmed = !(failure instanceof ApiError) || failure.status === 408 || failure.status >= 500;
-      setSubmission({ draft, key, unconfirmed: unconfirmed || recovering });
+      const submission = { draft, key, unconfirmed: unconfirmed || recovering };
       if (unconfirmed) {
-        setError("Storage wasn’t confirmed. Submit this draft unchanged to retry without queuing a duplicate.");
+        update({ submission, error: unconfirmedText });
       } else if (failure.status === 400 && failure.message === "target_unavailable") {
-        setError("At least one selected target is unavailable. Nothing was stored or queued. Check your targets and routing rules.");
+        update({
+          submission,
+          error: "At least one selected target is unavailable. Nothing was stored or queued. Check your targets and routing rules.",
+        });
+      } else if (failure.status === 400 && failure.message === "no_targets") {
+        update({
+          submission,
+          error: "No target was selected: no routing rule matched this message and no default target is enabled. Nothing was stored or queued. Add a matching rule or a fallback default target, or choose specific targets.",
+        });
       } else {
-        setError(`Couldn’t send the message. ${errorText(failure)}`);
+        update({ submission, error: `Couldn’t send the message. ${errorText(failure)}` });
       }
       report(failure);
       return;
@@ -82,20 +114,22 @@ export function useComposer(
       request.current = null;
       if (!controller.signal.aborted) setBusy(false);
     }
-    setSubmission(null);
+    // A confirmed receipt starts the next message from an empty form and a new key.
+    setState(emptyComposer);
     onStored(messageId);
   };
   return {
     title,
-    setTitle,
+    setTitle: (value: string) => update({ title: value }),
     body,
-    setBody,
+    setBody: (value: string) => update({ body: value }),
     priority,
-    setPriority,
+    setPriority: (value: number) => update({ priority: value }),
     explicit,
-    setExplicit,
+    setExplicit: (value: boolean) => update({ explicit: value }),
     selected,
-    setSelected,
+    setSelected: (next: (current: readonly string[]) => readonly string[]) =>
+      setState((current) => ({ ...current, selected: next(current.selected) })),
     busy,
     error,
     available,

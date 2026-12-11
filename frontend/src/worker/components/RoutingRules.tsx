@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { RoutingManager } from "../../hooks/useRouting";
-import { isEditableTarget } from "../lib/targetAvailability";
+import { canSelectTarget, isEditableTarget } from "../lib/targetAvailability";
 import type { RoutingCondition, RoutingRule, Target } from "../../lib/types";
 import { Feedback } from "../../components/Feedback";
 import { Modal } from "../../components/Modal";
@@ -307,6 +307,13 @@ export function RoutingRules({
                     message. Even disabled rules must release their references
                     before a target can be deleted.
                   </p>
+                  {rule.enabled && targets.some((target) =>
+                    rule.target_ids.includes(target.id) && !canSelectTarget(target)) && (
+                    <Feedback tone="warning">
+                      This rule selects a disabled or unsupported target, so
+                      every message that matches it is rejected and not stored.
+                    </Feedback>
+                  )}
                 </fieldset>
               </section>
             ))}

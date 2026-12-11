@@ -110,6 +110,12 @@ async function fixture(t, cert = "valid") {
       return;
     }
     const answer = () => {
+      if (typeof mode === "object") {
+        // A scripted reply: the exact records for each family, optionally truncated.
+        const wire = { Status: 0, ...(mode.tc ? { TC: true } : {}), Answer: mode[family] ?? [] };
+        response.writeHead(200, { "content-type": "application/dns-json" }).end(JSON.stringify(wire));
+        return;
+      }
       const address = family === 1 ? "8.8.8.8" : mode === "mixed" ? "::ffff:10.0.0.1" : "2606:4700:4700::1111";
       const records = mode === "empty" || (mode === "v4-only" && family === 28) ? [] : [{ type: family, data: address }];
       const wire = mode === "servfail" && family === 28 ? { Status: 2 } : { Status: 0, Answer: records };
@@ -304,6 +310,39 @@ test("DNS rejections and a timed-out lookup fail before any provider connection"
     assert.equal(f.requests.length, 0);
     t.diagnostic(JSON.stringify({ mode, result, providerConnections: f.providerConnections, requests: f.requests.length }));
   }
+});
+
+test("every DNS answer must be a public address, including mapped and special-purpose forms", { timeout }, async (t) => {
+  const f = await fixture(t);
+  const a = (data) => ({ type: 1, data });
+  const aaaa = (data) => ({ type: 28, data });
+  const cname = { type: 5, data: "alias.example.test." };
+  // Each blocked case keeps a public address in the other family: one bad answer is enough.
+  const blocked = [
+    { 1: [a("127.0.0.1")] }, { 1: [a("169.254.169.254")] }, { 1: [a("100.64.0.1")] },
+    { 1: [a("192.168.1.1")] }, { 1: [a("10.0.0.1")] }, { 1: [a("224.0.0.1")] }, { 1: [a("0.0.0.0")] },
+    { 28: [aaaa("::1")] }, { 28: [aaaa("fe80::1")] }, { 28: [aaaa("fd00::1")] },
+    { 28: [aaaa("64:ff9b::a00:1")] }, { 28: [aaaa("::ffff:127.0.0.1")] }, { 28: [aaaa("ff02::1")] },
+    { 1: [cname, a("10.0.0.1")] }, { 1: [a("8.8.8.8")], 28: [aaaa("2606:4700:4700::1111")], tc: true },
+    // Malformed or mislabeled records, and any non-public record in either answer.
+    { 1: [a("8.8.8.8.8")] }, { 1: [a("2606:4700:4700::1111")] }, { 1: [aaaa("::1")] },
+  ];
+  const allowed = [
+    { 1: [a("192.0.0.9")], 28: [] }, { 1: [], 28: [aaaa("2001:1::1")] },
+    { 1: [cname, a("8.8.8.8")], 28: [cname] },
+  ];
+  for (const answers of blocked) {
+    f.useDns({ 1: [a("8.8.8.8")], 28: [aaaa("2606:4700:4700::1111")], ...answers });
+    assert.deepEqual(await f.send("bark", bark(base)), failure("destination_blocked"), JSON.stringify(answers));
+  }
+  assert.equal(f.providerConnections, 0);
+  assert.equal(f.requests.length, 0);
+  for (const answers of allowed) {
+    f.useDns(answers);
+    assert.deepEqual(await f.send("bark", bark(base)), successful, JSON.stringify(answers));
+  }
+  assert.equal(f.requests.length, allowed.length);
+  t.diagnostic(JSON.stringify({ blocked: blocked.length, allowed: allowed.length, providerRequests: f.requests.length }));
 });
 
 test("workerd rejects both the wrong certificate hostname and an untrusted CA before HTTP", { timeout }, async (t) => {

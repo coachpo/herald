@@ -3,7 +3,7 @@ import { Icon } from "./Icon";
 
 interface FeedbackProps {
   readonly children: ReactNode;
-  readonly tone?: "error" | "success" | "info";
+  readonly tone?: "error" | "warning" | "success" | "info";
   readonly onRetry?: () => void;
 }
 
@@ -15,7 +15,11 @@ export function Feedback({ children, tone = "info", onRetry }: FeedbackProps) {
     >
       <Icon
         name={
-          tone === "error" ? "alert" : tone === "success" ? "check" : "clock"
+          tone === "error" || tone === "warning"
+            ? "alert"
+            : tone === "success"
+              ? "check"
+              : "clock"
         }
       />
       <div>{children}</div>

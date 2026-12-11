@@ -10,6 +10,9 @@ export function useRouting(token: string, report: (error: unknown) => void) {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [conflict, setConflict] = useState(false);
+  // The rules new receipts use now. A dirty draft keeps its base revision in
+  // `saved`, so what a target change would break is judged from this instead.
+  const [latestRules, setLatestRules] = useState<RoutingRule[] | null>(null);
   const dirty =
     saved !== null && JSON.stringify(saved.rules) !== JSON.stringify(rules);
 
@@ -23,6 +26,7 @@ export function useRouting(token: string, report: (error: unknown) => void) {
         if (signal?.aborted) return;
         setSaved(result);
         setRules(result.rules);
+        setLatestRules(result.rules);
         setConflict(false);
       } catch (failure) {
         if (signal?.aborted) return;
@@ -42,6 +46,19 @@ export function useRouting(token: string, report: (error: unknown) => void) {
     void load(controller.signal);
     return () => controller.abort();
   }, [load]);
+
+  /** Re-read the server's rules without touching the draft; null if they can't be read. */
+  const checkLatest = useCallback(async (): Promise<RoutingRule[] | null> => {
+    try {
+      const result = await getRouting(token);
+      setLatestRules(result.rules);
+      return result.rules;
+    } catch (failure) {
+      report(failure);
+      setLatestRules(null);
+      return null;
+    }
+  }, [token, report]);
 
   useEffect(() => {
     if (!dirty) return;
@@ -66,6 +83,7 @@ export function useRouting(token: string, report: (error: unknown) => void) {
       const result = await putRouting(token, { revision: saved.revision, rules });
       setSaved(result);
       setRules(result.rules);
+      setLatestRules(result.rules);
       setNotice(
         `Routing rules saved. Revision ${result.revision}. New messages use this configuration.`,
       );
@@ -80,6 +98,14 @@ export function useRouting(token: string, report: (error: unknown) => void) {
         setError(
           "Routing rules changed in another session. Your draft is kept here. Reload the latest configuration before saving; reloading requires discarding this draft.",
         );
+      } else if (
+        failure instanceof ApiError &&
+        failure.status === 400 &&
+        failure.message === "target_unavailable"
+      ) {
+        setError(
+          "Couldn’t save routing rules: a rule selects a target that no longer exists. Refresh the targets, remove it from the rule, and save again. Your draft has been kept.",
+        );
       } else {
         setError(
           `Couldn’t save routing rules. ${errorText(failure)} Your draft has been kept.`,
@@ -92,6 +118,8 @@ export function useRouting(token: string, report: (error: unknown) => void) {
 
   return {
     saved,
+    latestRules,
+    checkLatest,
     rules,
     changeRules,
     dirty,

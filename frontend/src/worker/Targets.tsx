@@ -1,18 +1,20 @@
+import { useEffect } from "react";
 import { Feedback } from "../components/Feedback";
 import { Icon } from "../components/Icon";
 import { Modal } from "../components/Modal";
 import { TargetForm } from "./components/TargetForm";
 import { RoutingRules } from "./components/RoutingRules";
+import { RoutingImpactDetails } from "./components/RoutingImpactDetails";
 import { useTargets } from "./hooks/useTargets";
 import type { RoutingManager } from "../hooks/useRouting";
-import { isEditableTarget } from "./lib/targetAvailability";
+import { isEditableTarget, routingImpact, type TargetAvailability } from "./lib/targetAvailability";
 import type { Target } from "../lib/types";
 
 export interface TargetsProps {
   readonly routing: RoutingManager;
   readonly token: string;
   readonly targets: readonly Target[];
-  readonly reload: () => Promise<void>;
+  readonly reload: () => Promise<Target[] | undefined>;
   readonly report: (error: unknown) => void;
   readonly loading?: boolean;
   readonly onRefresh?: () => void;
@@ -36,6 +38,21 @@ export function Targets({
 }: TargetsProps) {
   const manager = useTargets({ token, reload, report });
   const locked = manager.busy !== null || manager.needsRefresh || loading;
+  const { sync } = manager;
+  const { checkLatest } = routing;
+  // Another session may have changed targets or rules since this tab loaded them.
+  useEffect(() => {
+    void sync();
+    void checkLatest();
+  }, [sync, checkLatest]);
+  // New receipts use the server's current rules, not an unsaved draft.
+  const impactOf = (target: Target, next: TargetAvailability) =>
+    routingImpact(target, next, targets, routing.latestRules);
+  const editing = manager.editor?.target ?? null;
+  const editImpact = (next: TargetAvailability) => editing ? impactOf(editing, next) : null;
+  const deleteImpact = manager.deleting && impactOf(manager.deleting, { enabled: false, is_default: false });
+  const disableImpact = manager.disabling &&
+    impactOf(manager.disabling, { enabled: false, is_default: manager.disabling.is_default });
 
   return (
     <main id="main-content" className="stack">
@@ -50,8 +67,10 @@ export function Targets({
             className="button secondary"
             disabled={manager.busy !== null || loading}
             onClick={() => {
-              if (onRefresh && !manager.needsRefresh) onRefresh();
-              else void manager.refresh();
+              if (onRefresh && !manager.needsRefresh) {
+                manager.clearListError();
+                onRefresh();
+              } else void manager.refresh();
             }}
           >
             <Icon name="refresh" size={16} />
@@ -68,7 +87,7 @@ export function Targets({
         </div>
       </div>
 
-      {manager.notice && <Feedback tone="success">{manager.notice}</Feedback>}
+      {manager.notice && <Feedback tone={manager.notice.tone}>{manager.notice.text}</Feedback>}
       {manager.listError && (
         <Feedback tone="error" onRetry={() => void manager.refresh()}>
           {manager.listError}
@@ -145,17 +164,30 @@ export function Targets({
                       <button
                         type="button"
                         className="button ghost"
-                        disabled={locked}
-                        onClick={() => manager.edit(target)}
-                        aria-label={`Edit ${target.name}`}
+                        // Disabling the focused button would drop keyboard focus
+                        // before the editor opens; edit() ignores repeat clicks.
+                        disabled={locked && manager.busy !== `edit:${target.id}`}
+                        aria-disabled={manager.busy === `edit:${target.id}` || undefined}
+                        onClick={() => {
+                          void checkLatest();
+                          void manager.edit(target);
+                        }}
+                        aria-label={manager.busy === `edit:${target.id}` ? `Opening ${target.name}` : `Edit ${target.name}`}
                       >
-                        Edit
+                        {manager.busy === `edit:${target.id}` ? "Opening…" : "Edit"}
                       </button>
                       <button
                         type="button"
                         className="button ghost"
-                        disabled={locked}
-                        onClick={() => void manager.toggle(target)}
+                        // Stays focusable while its own check or save runs.
+                        disabled={locked && manager.busy !== `toggle:${target.id}`}
+                        aria-disabled={manager.busy === `toggle:${target.id}` || undefined}
+                        onClick={() => void manager.toggle(target, async () => routingImpact(
+                          target,
+                          { enabled: false, is_default: target.is_default },
+                          targets,
+                          await checkLatest(),
+                        ))}
                         aria-label={`${target.enabled ? "Disable" : "Enable"} ${target.name}`}
                       >
                         {manager.busy === `toggle:${target.id}`
@@ -184,9 +216,10 @@ export function Targets({
 
       <p className="muted small">
         Enabled default targets receive automatically routed messages only when
-        no routing rule matches. If a selected target is unsupported, the
-        message is not stored. Disabling a supported target does not cancel
-        deliveries already queued.
+        no routing rule matches. A message is rejected and not stored if any
+        target it selects is disabled or unsupported, including a target chosen
+        by a matching rule. Disabling a target does not cancel deliveries
+        already queued.
       </p>
 
       <RoutingRules manager={routing} targets={targets} targetsLoading={loading} />
@@ -201,9 +234,49 @@ export function Targets({
             target={manager.editor.target}
             busy={manager.busy === "save"}
             error={manager.formError}
-            onSubmit={manager.save}
+            impact={editImpact}
+            onSubmit={(input, cleared) => manager.save(input, editImpact(input), cleared)}
             onCancel={manager.closeEditor}
           />
+        </Modal>
+      )}
+
+      {manager.disabling && (
+        <Modal
+          title="Disable delivery target?"
+          onClose={manager.closeDisable}
+          busy={manager.busy !== null}
+        >
+          <div className="stack">
+            <p>
+              Disable <strong>{manager.disabling.name}</strong> for new
+              messages? Deliveries already queued are unchanged.
+            </p>
+            {disableImpact && <RoutingImpactDetails impact={disableImpact} />}
+            {manager.disableError && (
+              <Feedback tone="error">{manager.disableError}</Feedback>
+            )}
+            <div className="form-actions">
+              <button
+                type="button"
+                className="button secondary"
+                disabled={manager.busy !== null}
+                onClick={manager.closeDisable}
+              >
+                Keep enabled
+              </button>
+              <button
+                type="button"
+                className="button danger"
+                disabled={manager.busy !== null}
+                onClick={() => manager.confirmDisable(disableImpact)}
+              >
+                {manager.busy === `toggle:${manager.disabling.id}`
+                  ? "Disabling…"
+                  : "Disable target"}
+              </button>
+            </div>
+          </div>
         </Modal>
       )}
 
@@ -223,6 +296,13 @@ export function Targets({
               rules, and save the rules first. Targets with unfinished or failed
               deliveries cannot be deleted. Successful delivery history is kept.
             </p>
+            {deleteImpact?.lastDefault && (
+              <Feedback tone="warning">
+                This is the only enabled default target. After it is deleted,
+                automatically routed messages that match no rule are rejected
+                and not stored.
+              </Feedback>
+            )}
             {manager.deleteError && (
               <Feedback tone="error">{manager.deleteError}</Feedback>
             )}

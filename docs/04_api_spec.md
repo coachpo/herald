@@ -1,6 +1,6 @@
 # API
 
-The [generated OpenAPI document](openapi.yaml) defines paths, request fields, and response schemas. Authenticate with `Authorization: Bearer <token>`: the ingest token is accepted only by `POST /api/ingest`; the separate management token protects the other API routes. Missing or invalid tokens return `401 invalid_token` with a Bearer challenge. `GET /health` is public. Unknown API paths return JSON `404`, not the dashboard.
+The [generated OpenAPI document](openapi.yaml) defines paths, request fields, and response schemas. Authenticate with `Authorization: Bearer <token>`: the ingest token is accepted only by `POST /api/ingest`; the separate management token protects the other API routes. Missing or invalid tokens return `401 invalid_token` with a Bearer challenge. `GET /health` is public. Every `GET` route also answers `HEAD` with the same status, headers, and authentication, without a body, so HEAD-based uptime checks work. Unknown API paths return JSON `404`, not the dashboard; a known path with another method returns `405` with an `Allow` header.
 
 ## Receive a message
 
@@ -40,7 +40,11 @@ Target management supports three kinds for creation and updates:
 | ntfy | `server_base_url`, `topic`, optional `access_token` |
 | Gotify | `server_base_url`, `app_token` |
 
-Target secrets are omitted in responses. On a same-kind update, omit an unchanged secret to preserve it. Changing kind requires the new kind's configuration and is rejected if unfinished work exists. Disabling a target excludes it from new receipts but does not cancel accepted deliveries. Deletion returns `409 target_referenced_by_routing` if any rule references it, including a disabled rule, or `409 target_has_unfinished_deliveries` if it still has unfinished work.
+`server_base_url` is the provider server's address. Herald posts to `/push` under it for Bark, to `/message` for Gotify, and sends ntfy's JSON request to the address itself, so ntfy normally uses the server root (for example `https://ntfy.sh`). Because Bark and ntfy also accept a device key or topic in the URL path, a copied device or topic URL would reach a different publish endpoint that still answers `2xx`. Saving or enabling therefore rejects a Bark address that contains its device key and an ntfy address whose last path segment is its topic. An ntfy topic is 1–64 letters, digits, `_`, or `-`.
+
+Invalid configurations return `422 validation_error` with an `errors` list that names the field, for example `{"field": "config.server_base_url", "code": "contains_topic"}`. Address-specific codes are `value_error` (not an accepted URL), `destination_blocked` (an A or AAAA lookup failed or timed out or returned any non-public address, or neither lookup returned an address), `contains_topic`, and `contains_device_key`; `config.topic` can also report `string_too_long`.
+
+Target secrets are omitted in responses. On a same-kind update, omit an unchanged secret to preserve it; for ntfy, send an empty `access_token` to remove the saved token. Changing kind requires the new kind's configuration and is rejected if unfinished work exists. Disabling a target makes it unavailable for new receipts but does not cancel accepted deliveries. Rules keep their references to a disabled target, so a receipt that a matching rule routes to it is rejected with `400 target_unavailable`, and disabling the last enabled default turns unmatched automatic receipts into `400 no_targets`. Deletion returns `409 target_referenced_by_routing` if any rule references it, including a disabled rule, or `409 target_has_unfinished_deliveries` if it still has unfinished work.
 
 Use `PATCH /api/targets/{target_id}` with `{"enabled": false}` or `{"enabled": true}` to change only the target's availability for new receipts. It returns `204` with no body and leaves the saved destination, credentials, and default setting unchanged. Disabling does not resolve the destination. Enabling validates the current saved configuration and DNS before changing availability; invalid configurations or DNS failures return `422`. If a concurrent edit replaces the configuration during validation, enabling returns `409 target_changed`; reload before trying again. An unknown target returns `404 target_not_found`.
 
@@ -90,5 +94,18 @@ Explicit selection records `mode: "explicit"`, null revision, and no matched IDs
 ## Delivery states
 
 A job progresses from `pending` to `sending`, then `sent`, delayed `retry`, or terminal `failed`. Only a failed delivery can be reopened through `POST /api/deliveries/{delivery_id}/retry`; other states return `409 only_failed_deliveries_can_retry`. A successful manual retry resets the cycle counter and preserves total attempts. Delivery `2xx` means provider acceptance, not end-device display.
+
+A delivery's `last_error` holds the code of its most recent failure and becomes null after a successful attempt. A manual retry keeps the previous code until the next attempt finishes.
+
+| `last_error` | Meaning |
+| --- | --- |
+| `http_<status>` | The provider answered with a non-`2xx` status. Redirects are not followed, so a `3xx` status also fails. |
+| `timeout` | The DNS check or provider request did not finish within the attempt's time limit. |
+| `transport_error` | The connection or TLS handshake failed. |
+| `destination_blocked` | An A or AAAA lookup failed or returned any non-public address, or neither lookup returned an address; nothing was sent. |
+| `unsupported_target` | The saved target is outside the supported destination policy; it fails without sending or rerouting. |
+| `target_unavailable` | The target's saved configuration was unavailable at claim time. |
+| `interrupted` | A lease expired before the attempt's result was recorded. The provider may have accepted it. |
+| `attempts_exhausted` | A queued job already reached the attempt limit, so it became `failed` without another attempt. |
 
 `POST /api/cleanup` returns the number of messages removed and only removes fully delivered history past retention. `GET /health` distinguishes unavailable D1 from a connected database with absent or stale scheduled scan activity; both return `503`. A recent successful scan returns `200`, with the last scan time and count of due jobs. Health does not prove that a provider received or displayed a message.

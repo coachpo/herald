@@ -202,6 +202,14 @@
   justify-self: start;
   font-size: 12px;
 }
+/* Focus lands here after a retry; show it only for keyboard navigation. */
+.delivery h4:focus {
+  outline: none;
+}
+.delivery h4:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
 .delivery-error {
   font-size: 13px;
   padding-left: 12px;

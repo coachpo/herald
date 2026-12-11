@@ -63,8 +63,9 @@ export function Login({ checking, error, onConnect }: LoginProps) {
           </button>
         </form>
         <p id="token-help" className="small muted login-security">
-          The token stays in this tab’s session storage. Receiving messages uses
-          a separate ingest token.
+          The token stays in this tab only: in session storage, or in page memory
+          if the browser blocks site storage. Receiving messages uses a separate
+          ingest token.
         </p>
       </section>
       <div className="login-pipeline">

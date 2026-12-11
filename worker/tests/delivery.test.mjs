@@ -162,7 +162,7 @@ async function fixture(t, { alternateKey = false } = {}) {
     ORDER BY d.available_at, d.id
   `).all()).results;
   return {
-    db, rows, request, scheduled, holdNext, providerCalls,
+    base, db, rows, request, scheduled, holdNext, providerCalls,
     get now() { return now; },
     set now(value) { now = value; },
     get dnsCalls() { return dnsCalls; },
@@ -396,12 +396,20 @@ test('manual cleanup removes only fully successful messages older than retention
 
 test('empty scans are healthy; stale scheduling and D1 failures report different health', { timeout }, async (t) => {
   const f = await fixture(t);
+  // HEAD-based monitors see the GET status without a body; other methods list both.
+  const probe = async (method) => {
+    const response = await fetch(new URL('/health', f.base), { method });
+    return { status: response.status, body: await response.text(), allow: response.headers.get('allow') };
+  };
   const notScanned = await f.request('GET', '/health');
   assert.equal(notScanned.status, 503);
   assert.equal(notScanned.payload.database, 'connected');
   assert.deepEqual(notScanned.payload.scheduler, { status: 'not_scanned', last_success_at: null, due_count: 0 });
+  assert.deepEqual(await probe('HEAD'), { status: 503, body: '', allow: null });
 
   assert.equal((await f.scheduled()).outcome, 'ok');
+  assert.deepEqual(await probe('HEAD'), { status: 200, body: '', allow: null });
+  assert.deepEqual(await probe('OPTIONS'), { status: 405, body: '{"detail":"Method Not Allowed"}', allow: 'GET, HEAD' });
   const active = await f.request('GET', '/health');
   assert.equal(active.status, 200);
   assert.equal(active.payload.scheduler.status, 'active');

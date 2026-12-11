@@ -1,6 +1,12 @@
 import { useEffect, useRef } from "react";
 import type { Message } from "../../lib/types";
-import { countDeliveries, dateTime, deliveryLabels, deliverySummary } from "../../lib/presentation";
+import {
+  countDeliveries,
+  dateTime,
+  deliveryErrorText,
+  deliveryLabels,
+  deliverySummary,
+} from "../../lib/presentation";
 import { Icon } from "../../components/Icon";
 import { Feedback } from "../../components/Feedback";
 
@@ -9,6 +15,8 @@ interface MessageDetailProps {
   readonly message?: Message;
   readonly error?: string;
   readonly opened: boolean;
+  /** Move focus to the title; false when the detail is only restored after navigation. */
+  readonly autoFocus: boolean;
   readonly onBack: () => void;
   readonly onReload: () => void;
   readonly retrying: string | null;
@@ -20,6 +28,7 @@ export function MessageDetail({
   message,
   error,
   opened,
+  autoFocus,
   onBack,
   onReload,
   retrying,
@@ -28,8 +37,8 @@ export function MessageDetail({
   const title = useRef<HTMLHeadingElement>(null);
   const ready = message !== undefined;
   useEffect(() => {
-    if (opened) title.current?.focus({ preventScroll: true });
-  }, [opened, id, ready]);
+    if (opened && autoFocus) title.current?.focus({ preventScroll: true });
+  }, [opened, autoFocus, id, ready]);
   const back = (
     <button className="ghost back-to-list" onClick={onBack}>
       <Icon name="back" />
@@ -144,7 +153,7 @@ export function MessageDetail({
           {message.deliveries.map((delivery) => (
             <article className="delivery" key={delivery.id}>
               <div className="section-heading">
-                <h4>{delivery.target_name}</h4>
+                <h4 id={`delivery-${delivery.id}`} tabIndex={-1}>{delivery.target_name}</h4>
                 <span className={`status ${delivery.status}`}>
                   <Icon
                     name={
@@ -169,13 +178,18 @@ export function MessageDetail({
               </p>
               {delivery.last_error && (
                 <p className="delivery-error">
-                  {delivery.last_error === "unsupported_target"
-                    ? "This target is not supported by the Worker. The delivery was not sent or redirected."
-                    : delivery.last_error}
+                  {delivery.status === "pending" || delivery.status === "sending"
+                    ? "Previous attempt: "
+                    : delivery.status === "retry"
+                      ? "Last attempt: "
+                      : ""}
+                  {deliveryErrorText(delivery.last_error)}{" "}
+                  <code>{delivery.last_error}</code>
                 </p>
               )}
               {delivery.status === "failed" && (
                 <button
+                  id={`retry-${delivery.id}`}
                   className="secondary"
                   disabled={retrying !== null}
                   onClick={() => onRetry(delivery.id)}
