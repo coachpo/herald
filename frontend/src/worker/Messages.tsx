@@ -43,7 +43,7 @@ export function Messages({
   const detailId = !compact || detailOpen ? currentId : null;
   const summaryCounts = page.messages.find((message) => message.id === detailId)?.delivery_counts;
   const stamp = summaryCounts ? JSON.stringify(summaryCounts) : null;
-  const detail = useMessageDetail(token, detailId, report, refresh, onlyFailed && stamp === null);
+  const detail = useMessageDetail(token, detailId, report, refresh);
   const { load: loadDetail } = detail;
   const lastSummary = useRef<{ id: string | null; stamp: string | null }>(null);
 

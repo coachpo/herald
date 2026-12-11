@@ -66,14 +66,14 @@ function simulatedDns(request) {
   });
 }
 
-async function fixture(t, alternateKey) {
+async function fixture(t, { alternateKey, outbound = simulatedDns } = {}) {
   let gate;
   const databaseId = randomUUID();
   const worker = (name, key) => ({
     dev: {
       outboundService: {
         type: 'fetcher',
-        handler: simulatedDns,
+        handler: outbound,
       },
     },
     config: {
@@ -371,22 +371,34 @@ test('revision CAS and receipt fences reject stale rule and target snapshots', {
   const targetRows = await receipt(db, 'target-race');
   assertReceipt(targetRows, targetReceived, decision('rules', 2, ['second', 'third']), [renamed.payload, c, d]);
 
-  const disablingGate = pauseReceipts();
-  const disablingRace = request('POST', ingest, { body: 'No partial delivery or fallback', idempotency_key: 'unavailable-race' });
-  await disablingGate.entered;
-  const disabled = await request('PUT', `${targets}/${c.id}`, { ...ntfy('c'), enabled: false });
-  assert.equal(disabled.status, 200);
-  disablingGate.release();
-  const unavailable = await disablingRace;
-  assert.deepEqual(unavailable, rejected(400, 'target_unavailable'));
-  assert.deepEqual(await receipt(db, 'unavailable-race'), { rows: [], deliveries: [] });
+  const cPath = `${targets}/${c.id}`;
+  const disablingRaces = [];
+  for (const [method, targetUpdate, status] of [
+    ['PUT', { ...ntfy('c'), enabled: false }, 200],
+    ['PATCH', { enabled: false }, 204],
+  ]) {
+    const key = `unavailable-race-${method}`;
+    const disablingGate = pauseReceipts();
+    const pending = request('POST', ingest, { body: 'No partial delivery or fallback', idempotency_key: key });
+    await disablingGate.entered;
+    try {
+      assert.equal((await request(method, cPath, targetUpdate)).status, status);
+    } finally {
+      disablingGate.release();
+    }
+    const unavailable = await pending;
+    assert.deepEqual(unavailable, rejected(400, 'target_unavailable'));
+    assert.deepEqual(await receipt(db, key), { rows: [], deliveries: [] });
+    disablingRaces.push({ method, ...unavailable });
+    assert.equal((await request('PATCH', cPath, { enabled: true })).status, 204);
+  }
   const final = await totals();
   assert.deepEqual(final, expectedTotals(2, 6));
   t.diagnostic(JSON.stringify({
     saveStatuses: saves.map(({ status }) => status), losingSave: saves[1 - winner], savedRevision: saved.revision,
     ruleRace: { status: received.status, revision: updated.payload.revision, deliveries: ruleRows.deliveries },
     targetRace: { status: targetReceived.status, revision: 2, deliveries: targetRows.deliveries },
-    disablingRace: unavailable, final,
+    disablingRaces, final,
   }));
 });
 
@@ -443,26 +455,141 @@ test('target management encrypts credentials and enforces references and DNS pol
   assert.deepEqual(await request('PUT', url, ntfy('different kind')), rejected(409, 'target_has_unfinished_deliveries'));
 });
 
+test('availability edits disable without DNS and validate the saved destination before enabling', { timeout }, async (t) => {
+  let dnsFailure = false;
+  let dnsLookups = 0;
+  const { request, db } = await fixture(t, {
+    outbound(request) {
+      const answer = simulatedDns(request);
+      dnsLookups++;
+      return dnsFailure ? MiniflareResponse.json({ Status: 2 }) : answer;
+    },
+  });
+  const target = await createTarget(request, ntfy('default', true));
+  const path = `${targets}/${target.id}`;
+  const ciphertext = () => db.prepare('SELECT config_encrypted FROM targets WHERE id = ?')
+    .bind(target.id).first('config_encrypted');
+  const savedConfig = await ciphertext();
+  const input = { body: 'Keep queued delivery', idempotency_key: 'before-disable' };
+  const accepted = await request('POST', ingest, input);
+  const queued = await receipt(db, input.idempotency_key);
+  assertReceipt(queued, accepted, decision('defaults', 0), [target]);
+
+  dnsFailure = true;
+  const beforeDisable = dnsLookups;
+  assert.deepEqual(await request('PATCH', path, { enabled: false }, ingestToken), rejected(401, 'invalid_token'));
+  for (const body of [{ enabled: 'false' }, {}, { enabled: false, name: 'not an edit' }]) {
+    const invalid = await request('PATCH', path, body);
+    assert.equal(invalid.status, 422);
+    assert.equal(invalid.payload.detail, 'validation_error');
+  }
+  assert.deepEqual((await request('GET', targets)).payload, { targets: [target] });
+  assert.deepEqual(await request('PATCH', path, { enabled: false }), { status: 204, payload: null });
+  assert.equal(dnsLookups, beforeDisable, 'disabling must not resolve the destination');
+  assert.deepEqual((await request('GET', targets)).payload, { targets: [{ ...target, enabled: false }] });
+  assert.deepEqual(await request('POST', ingest, { body: 'New receipt' }), rejected(400, 'no_targets'));
+  assert.deepEqual(await receipt(db, input.idempotency_key), queued);
+
+  const unavailable = await request('PATCH', path, { enabled: true });
+  assert.equal(unavailable.status, 422);
+  assert.equal(unavailable.payload.detail, 'validation_error');
+  assert.ok(dnsLookups > beforeDisable, 'enabling must resolve the destination');
+  assert.deepEqual((await request('GET', targets)).payload, { targets: [{ ...target, enabled: false }] });
+
+  dnsFailure = false;
+  assert.deepEqual(await request('PATCH', path, { enabled: true }), { status: 204, payload: null });
+  assert.deepEqual((await request('GET', targets)).payload, { targets: [target] });
+  assert.equal((await request('POST', ingest, { body: 'Accept again' })).status, 201);
+  assert.ok(await ciphertext() === savedConfig, 'availability changes must not rewrite encrypted configuration');
+  assert.deepEqual(await request('PATCH', `${targets}/missing`, { enabled: false }), rejected(404, 'target_not_found'));
+});
+
+test('availability and full edits reject stale writes during DNS validation', { timeout }, async (t) => {
+  let gate;
+  const { request } = await fixture(t, {
+    async outbound(request) {
+      const answer = simulatedDns(request);
+      const host = new URL(request.url).searchParams;
+      if (gate?.host === host.get('name') && host.get('type') === '1') {
+        gate.entered.resolve();
+        await gate.release.promise;
+      }
+      return answer;
+    },
+  });
+  async function whileResolving(host, start, concurrent) {
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    gate = { host, entered, release };
+    const pending = start();
+    try {
+      await Promise.race([
+        entered.promise,
+        pending.then((result) => assert.fail(`request returned ${result.status} before entering DNS`)),
+      ]);
+      await concurrent();
+    } finally {
+      gate = undefined;
+      release.resolve();
+    }
+    return pending;
+  }
+
+  const original = ntfy('original');
+  const target = await createTarget(request, original);
+  const path = `${targets}/${target.id}`;
+  const replacement = {
+    ...ntfy('replacement'),
+    config: { server_base_url: 'https://ipv4-only.example', topic: 'new-topic' },
+  };
+  const stalePut = await whileResolving('ipv4-only.example',
+    () => request('PUT', path, replacement),
+    async () => assert.equal((await request('PATCH', path, { enabled: false })).status, 204),
+  );
+  assert.deepEqual(stalePut, rejected(409, 'target_changed'));
+  assert.deepEqual((await request('GET', targets)).payload, { targets: [{ ...target, enabled: false }] });
+
+  const staleEnable = await whileResolving('public.example',
+    () => request('PATCH', path, { enabled: true }),
+    async () => assert.equal((await request('PUT', path, { ...replacement, enabled: false })).status, 200),
+  );
+  assert.deepEqual(staleEnable, rejected(409, 'target_changed'));
+  assert.deepEqual((await request('GET', targets)).payload, {
+    targets: [{ id: target.id, ...replacement, enabled: false }],
+  });
+
+  const removedEnable = await whileResolving('ipv4-only.example',
+    () => request('PATCH', path, { enabled: true }),
+    async () => assert.equal((await request('DELETE', path)).status, 204),
+  );
+  assert.deepEqual(removedEnable, rejected(404, 'target_not_found'));
+  assert.deepEqual((await request('GET', targets)).payload, { targets: [] });
+});
+
 test('unsupported legacy targets remain visible but cannot receive new deliveries', { timeout }, async (t) => {
   const { request, db, totals } = await fixture(t);
   const accepted = await createTarget(request, ntfy('default', true));
   const oldConfig = { server_base_url: 'https://public.example:8443', topic: 'alerts' };
   const oldCipher = await encryptConfig(oldConfig, encryptionKey);
   const oldMqtt = await encryptConfig({ broker_host: 'public.example', topic: 'alerts' }, encryptionKey);
-  const compatible = await encryptConfig({ server_base_url: 'https://public.example', topic: 'alerts' }, encryptionKey);
+  const compatible = await encryptConfig({ server_base_url: 'https://public.example/prefix/', topic: 'alerts' }, encryptionKey);
+  const needsAddressEdit = await encryptConfig({ server_base_url: ' https://public.example', topic: 'alerts' }, encryptionKey);
+  const needsTopicEdit = await encryptConfig({ server_base_url: 'https://public.example', topic: ' alerts ' }, encryptionKey);
   const legacy = [
-    { id: 'legacy-port', kind: 'ntfy', cipher: oldCipher },
-    { id: 'legacy-mqtt', kind: 'mqtt', cipher: oldMqtt },
-    { id: 'legacy-compatible', kind: 'ntfy', cipher: compatible },
+    { id: 'legacy-port', kind: 'ntfy', cipher: oldCipher, enabled: 1 },
+    { id: 'legacy-mqtt', kind: 'mqtt', cipher: oldMqtt, enabled: 1 },
+    { id: 'legacy-compatible', kind: 'ntfy', cipher: compatible, enabled: 1 },
+    { id: 'legacy-address', kind: 'ntfy', cipher: needsAddressEdit, enabled: 0 },
+    { id: 'legacy-topic', kind: 'ntfy', cipher: needsTopicEdit, enabled: 0 },
   ];
-  await db.batch(legacy.map(({ id, kind, cipher }) => db.prepare(`
+  await db.batch(legacy.map(({ id, kind, cipher, enabled }) => db.prepare(`
     INSERT INTO targets (id, name, kind, config_encrypted, is_default, enabled)
-    VALUES (?1, ?1, ?2, ?3, 0, 1)
-  `).bind(id, kind, cipher)));
+    VALUES (?1, ?1, ?2, ?3, 0, ?4)
+  `).bind(id, kind, cipher, enabled)));
 
   const configured = (await request('GET', targets)).payload.targets;
   assert.deepEqual(configured.filter(({ delivery_error }) => delivery_error).map(({ id }) => id),
-    ['legacy-mqtt', 'legacy-port']);
+    ['legacy-address', 'legacy-mqtt', 'legacy-port']);
   const offPolicy = [
     { ...ntfy('nondefault'), config: oldConfig },
     { ...ntfy('IP literal'), config: { server_base_url: 'https://8.8.8.8', topic: 'alerts' } },
@@ -472,6 +599,22 @@ test('unsupported legacy targets remain visible but cannot receive new deliverie
     assert.deepEqual(await request('POST', targets, payload), rejected(422, 'unsupported_target'));
     assert.deepEqual(await request('PUT', `${targets}/legacy-port`, payload), rejected(422, 'unsupported_target'));
   }
+  assert.deepEqual(await request('PATCH', `${targets}/legacy-port`, { enabled: true }), rejected(422, 'unsupported_target'));
+  // A full PUT may normalize an address; enabling alone must validate the address dispatch will actually use.
+  assert.deepEqual(await request('PATCH', `${targets}/legacy-address`, { enabled: true }), rejected(422, 'unsupported_target'));
+  const unchanged = await db.prepare("SELECT enabled, config_encrypted FROM targets WHERE id = 'legacy-address'").first();
+  assert.equal(unchanged.enabled, 0);
+  assert.ok(unchanged.config_encrypted === needsAddressEdit, 'rejected enable must retain the saved configuration');
+  const rejectedTopic = await request('PATCH', `${targets}/legacy-topic`, { enabled: true });
+  assert.equal(rejectedTopic.status, 422);
+  assert.equal(rejectedTopic.payload.detail, 'validation_error');
+  assert.deepEqual(rejectedTopic.payload.errors, [{ field: 'config.topic', code: 'value_error' }]);
+  const unchangedTopic = await db.prepare("SELECT enabled, config_encrypted FROM targets WHERE id = 'legacy-topic'").first();
+  assert.equal(unchangedTopic.enabled, 0);
+  assert.ok(unchangedTopic.config_encrypted === needsTopicEdit, 'rejected enable must retain the saved topic');
+  assert.deepEqual(await request('PATCH', `${targets}/legacy-compatible`, { enabled: true }), { status: 204, payload: null });
+  assert.ok(await db.prepare("SELECT config_encrypted FROM targets WHERE id = 'legacy-compatible'")
+    .first('config_encrypted') === compatible, 'an accepted enable must not rewrite a supported URL');
   assert.equal((await db.prepare("SELECT config_encrypted FROM targets WHERE id = 'legacy-port'").first()).config_encrypted,
     oldCipher);
   assert.equal((await request('PUT', routing, { revision: 0, rules: [rule('old', [accepted.id, 'legacy-port'])] })).status, 200);
@@ -523,7 +666,7 @@ test('one MiB JSON fits alongside a large routing decision and chunked overflow 
 });
 
 test('one target database cannot be written with two different encryption keys', { timeout }, async (t) => {
-  const { request, alternateRequest, db } = await fixture(t, randomBytes(32).toString('base64url'));
+  const { request, alternateRequest, db } = await fixture(t, { alternateKey: randomBytes(32).toString('base64url') });
   // Only the primary Worker's D1 binding ran the migrations.
   assert.deepEqual(await alternateRequest('GET', routing), { status: 200, payload: { revision: 0, rules: [] } });
   const created = await createTarget(request, ntfy('original'));
@@ -536,6 +679,8 @@ test('one target database cannot be written with two different encryption keys',
   });
   assert.deepEqual(rejectedCreate, rejected(503, 'storage_unavailable'));
   assert.deepEqual(rejectedKindChange, rejected(503, 'storage_unavailable'));
+  assert.deepEqual(await alternateRequest('PATCH', `${targets}/${created.id}`, { enabled: false }),
+    rejected(503, 'storage_unavailable'));
   const { results } = await db.prepare('SELECT id, kind, config_encrypted FROM targets').all();
   assert.equal(results.length, 1);
   assert.equal(results[0].id, created.id);

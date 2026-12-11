@@ -101,8 +101,12 @@ export class DeliveryStore {
               lease_token = NULL, lease_expires_at = NULL,
               available_at = ${stamp}, updated_at = ${stamp},
               completed_at = CASE WHEN cycle_attempts >= ?3 THEN ${stamp} END
-          WHERE ${matchingKey} AND
-            (${expiredLease(stamp)} OR (${openStatus} AND cycle_attempts >= ?3))
+          WHERE ${matchingKey} AND id IN (
+            -- These states are disjoint and each can use its partial index.
+            SELECT id FROM deliveries WHERE ${expiredLease(stamp)}
+            UNION ALL
+            SELECT id FROM deliveries WHERE ${openStatus} AND cycle_attempts >= ?3
+          )
         `).bind(options.fingerprint, now, options.maxAttempts),
         this.db.prepare(`
           UPDATE deliveries
@@ -169,8 +173,8 @@ export class DeliveryStore {
     const stamp = clock(1);
     const health = await d1(() => this.db.prepare(`
       SELECT ${stamp} AS now, last_success_at,
-             (SELECT COUNT(*) FROM deliveries
-              WHERE (${openStatus} AND available_at <= ${stamp}) OR ${expiredLease(stamp)}) AS due_count
+             (SELECT COUNT(*) FROM deliveries WHERE ${openStatus} AND available_at <= ${stamp})
+             + (SELECT COUNT(*) FROM deliveries WHERE ${expiredLease(stamp)}) AS due_count
       FROM delivery_scan_state WHERE id = 1
     `).bind(now ?? null).first<DeliveryHealth>());
     if (!health) throw new ApiError("storage_unavailable", 503);

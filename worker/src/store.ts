@@ -153,27 +153,69 @@ export class Store {
     const { row, config } = await this.prepareTarget(id, target, previous);
     const fingerprint = await configKeyFingerprint(this.encryptionKey);
 
-    // Each edit encrypts with a fresh nonce, so the ciphertext doubles as a
-    // compare-and-swap value for the row whose secrets we used above.
-    const [update, current] = await d1(() => this.db.batch<{ config_encrypted: string; key_matches: number }>([
+    // Full edits change the ciphertext; availability-only edits do not.
+    // Compare both so a full edit cannot overwrite a concurrent disable.
+    const [update, current] = await d1(() => this.db.batch<{ config_encrypted: string; enabled: number; key_matches: number }>([
       this.db.prepare(`
         UPDATE targets SET name = ?2, kind = ?3, config_encrypted = ?4, is_default = ?5, enabled = ?6, egress_policy = 1
-        WHERE id = ?1 AND config_encrypted = ?7 AND (kind = ?3 OR NOT ${unfinished})
-          AND EXISTS (SELECT 1 FROM target_config_key WHERE id = 1 AND fingerprint = ?8)
-        RETURNING config_encrypted, 1 AS key_matches
+        WHERE id = ?1 AND config_encrypted = ?7 AND enabled = ?8 AND (kind = ?3 OR NOT ${unfinished})
+          AND EXISTS (SELECT 1 FROM target_config_key WHERE id = 1 AND fingerprint = ?9)
+        RETURNING config_encrypted, enabled, 1 AS key_matches
       `).bind(id, row.name, row.kind, row.config_encrypted, row.is_default, row.enabled,
-        previous.config_encrypted, fingerprint),
+        previous.config_encrypted, previous.enabled, fingerprint),
       this.db.prepare(`
-        SELECT config_encrypted, EXISTS (SELECT 1 FROM target_config_key WHERE id = 1 AND fingerprint = ?2) AS key_matches
+        SELECT config_encrypted, enabled,
+               EXISTS (SELECT 1 FROM target_config_key WHERE id = 1 AND fingerprint = ?2) AS key_matches
         FROM targets WHERE id = ?1
       `).bind(id, fingerprint),
     ]));
     if (update.results.length) return this.targetResponse(row, config);
     const state = current.results[0];
     if (!state) throw new ApiError("target_not_found", 404);
-    if (state.config_encrypted !== previous.config_encrypted) throw new ApiError("target_changed", 409);
+    if (state.config_encrypted !== previous.config_encrypted || state.enabled !== previous.enabled) {
+      throw new ApiError("target_changed", 409);
+    }
     if (!state.key_matches) throw new ApiError("storage_unavailable", 503);
     throw new ApiError("target_has_unfinished_deliveries", 409);
+  }
+
+  async setTargetEnabled(id: string, enabled: boolean): Promise<void> {
+    const fingerprint = await configKeyFingerprint(this.encryptionKey);
+    let validated: string | undefined;
+    if (enabled) {
+      const current = await d1(() => this.db.prepare(
+        "SELECT kind, config_encrypted FROM targets WHERE id = ?",
+      ).bind(id).first<Pick<TargetRow, "kind" | "config_encrypted">>());
+      if (!current) throw new ApiError("target_not_found", 404);
+      const config = await decryptConfig(current.config_encrypted, this.encryptionKey);
+      // Enablement does not write normalized values. Check the URL with the
+      // dispatch parser and require the provider fields to pass as stored.
+      if (!targetConfigSupported(current.kind, config)) throw new ApiError("unsupported_target", 422);
+      const normalized = await normalizeTargetConfig(current.kind, config);
+      const changed = Object.entries(normalized).find(([field, value]) => field !== "server_base_url" && config[field] !== value);
+      if (changed) throw new ApiError("validation_error", 422, [{ field: `config.${changed[0]}`, code: "value_error" }]);
+      validated = current.config_encrypted;
+    }
+
+    // Disable without reading the destination. Enabling checks the already
+    // validated ciphertext so a concurrent replacement cannot use stale DNS.
+    const configMatches = validated === undefined ? "1" : "config_encrypted = ?4";
+    const keyMatches = "EXISTS (SELECT 1 FROM target_config_key WHERE id = 1 AND fingerprint = ?3)";
+    const args = [id, enabled ? 1 : 0, fingerprint, ...(validated === undefined ? [] : [validated])];
+    const [, current] = await d1(() => this.db.batch<{ config_matches: number; key_matches: number }>([
+      this.db.prepare(`
+        UPDATE targets SET enabled = ?2
+        WHERE id = ?1 AND enabled <> ?2 AND ${keyMatches} AND ${configMatches}
+      `).bind(...args),
+      this.db.prepare(`
+        SELECT ${keyMatches} AS key_matches, ${configMatches} AS config_matches
+        FROM targets WHERE id = ?1
+      `).bind(...args),
+    ]));
+    const state = current.results[0];
+    if (!state) throw new ApiError("target_not_found", 404);
+    if (!state.key_matches) throw new ApiError("storage_unavailable", 503);
+    if (!state.config_matches) throw new ApiError("target_changed", 409);
   }
 
   async deleteTarget(id: string): Promise<void> {

@@ -4,7 +4,7 @@ import type { DeliveryStore } from "./delivery-store.ts";
 import { ApiError } from "./errors.ts";
 import type { MessageHistory } from "./message-history.ts";
 import { cursorAlphabet, cursorMaxLength, decodeCursor, historyPageSize, previewLength } from "./message-page.ts";
-import { messageSchema, routingSchema, targetSchema, targetViewSchema, type MessageInput } from "./models.ts";
+import { messageSchema, routingSchema, targetEnabledSchema, targetSchema, targetViewSchema, type MessageInput } from "./models.ts";
 import { requireToken } from "./security.ts";
 import type { Store } from "./store.ts";
 
@@ -13,7 +13,7 @@ type Services = { store: Store; deliveries: DeliveryStore; history: MessageHisto
 type Result = { description: string; schema?: z.ZodType };
 type QueryParameter = { name: string; description: string; schema: z.ZodType };
 type Route = {
-  method: "GET" | "POST" | "PUT" | "DELETE";
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   path: string;
   scope?: Scope;
   summary: string;
@@ -350,6 +350,20 @@ const routes: Route[] = [
     },
     async handle(data, store, targetId) {
       return Response.json(await store.updateTarget(targetId, data));
+    },
+  }),
+  bodyRoute(targetEnabledSchema, {
+    method: "PATCH", path: oneTarget, scope: "admin", summary: "Set target availability for new receipts",
+    responses: {
+      204: { description: "Target availability set; already accepted deliveries are unchanged" },
+      404: errorResult("Target not found"),
+      409: errorResult("Target configuration changed during enablement"),
+      ...writeErrors,
+      422: errorResult("Validation failed, or the stored destination could not be validated for enablement"),
+    },
+    async handle({ enabled }, store, targetId) {
+      await store.setTargetEnabled(targetId, enabled);
+      return new Response(null, { status: 204 });
     },
   }),
   {

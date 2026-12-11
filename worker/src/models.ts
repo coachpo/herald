@@ -6,7 +6,7 @@ const shortText = z.string().min(1)
 const priority = z.int().min(1).max(5);
 const truthyTargetFlag = /^(1|on|t|true|y|yes)$/i;
 const falsyTargetFlag = /^(0|off|f|false|n|no)$/i;
-// Target flags, unlike rule flags, use non-strict booleans in the existing API.
+// Full target writes accept non-strict booleans.
 const targetFlag = z.union([
   z.boolean(),
   z.literal(0),
@@ -38,6 +38,7 @@ export const targetSchema = z.strictObject({
     error: ({ input }) => input === "mqtt" ? "unsupported_target" : undefined,
   }),
 }).describe("A Bark, ntfy, or Gotify target using a public domain on HTTP:80 or HTTPS:443.");
+export const targetEnabledSchema = z.strictObject({ enabled: z.boolean() });
 export const targetViewSchema = z.object({
   ...targetFields,
   id: z.string(),

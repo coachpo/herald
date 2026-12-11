@@ -51,6 +51,7 @@ async function fixture(t) {
   let mf;
   let now = Math.ceil(Date.now() / 1000) + 60;
   let providerStatus = 500;
+  let dnsStatus = 0;
   t.after(async () => {
     try {
       await mf?.dispose();
@@ -65,6 +66,7 @@ async function fixture(t) {
       assert.equal(url.searchParams.get("name"), providerHost);
       const family = url.searchParams.get("type");
       assert.ok(family === "1" || family === "28");
+      if (dnsStatus !== 0) return MiniflareResponse.json({ Status: dnsStatus });
       return MiniflareResponse.json({
         Status: 0,
         Answer: [{ type: Number(family), data: family === "1" ? "8.8.8.8" : "2606:4700:4700::1111" }],
@@ -129,6 +131,7 @@ async function fixture(t) {
     advance: (seconds) => { now += seconds; },
     get now() { return now; },
     set providerStatus(status) { providerStatus = status; },
+    set dnsStatus(status) { dnsStatus = status; },
     scheduled: async () => {
       const result = await worker.scheduled({ cron, scheduledTime: new Date(0) });
       assert.equal(result.outcome, "ok");
@@ -263,7 +266,46 @@ test("the built dashboard manages real D1 and scheduled delivery at one origin",
   const targetResponse = await savedTarget;
   assert.equal(targetResponse.status(), 201);
   const target = await targetResponse.json();
-  await page.getByRole("heading", { name: "Fixture inbox", exact: true }).waitFor();
+  const inboxTarget = page.getByRole("article").filter({
+    has: page.getByRole("heading", { name: "Fixture inbox", exact: true }),
+  });
+  await inboxTarget.getByText("browser-tests", { exact: true }).waitFor();
+
+  // Change the destination in another client while this page still shows the old topic.
+  const targetPath = `/api/targets/${target.id}`;
+  const revised = await fetch(new URL(targetPath, f.base), {
+    method: "PUT",
+    headers: { authorization: `Bearer ${f.admin}`, "content-type": "application/json" },
+    body: JSON.stringify({
+      name: target.name, kind: target.kind, is_default: true,
+      config: { ...target.config, topic: "browser-tests-updated" },
+    }),
+  });
+  assert.equal(revised.status, 200);
+  assert.ok(await inboxTarget.getByText("browser-tests", { exact: true }).isVisible());
+  f.dnsStatus = 2;
+  const disabling = page.waitForResponse((response) => new URL(response.url()).pathname === targetPath &&
+    ["PUT", "PATCH"].includes(response.request().method()));
+  await inboxTarget.getByRole("button", { name: "Disable Fixture inbox" }).click();
+  const disabled = await disabling;
+  await inboxTarget.getByText("Disabled", { exact: true }).waitFor();
+  assert.ok(await inboxTarget.getByText("browser-tests-updated", { exact: true }).isVisible(),
+    "disabling from a stale list must preserve the newer topic");
+  assert.equal(disabled.status(), 204);
+  assert.equal(disabled.request().method(), "PATCH");
+  assert.deepEqual(disabled.request().postDataJSON(), { enabled: false });
+  const enableDenied = requestOf(page, "PATCH", targetPath);
+  await inboxTarget.getByRole("button", { name: "Enable Fixture inbox" }).click();
+  assert.equal((await enableDenied).status(), 422);
+  await page.getByRole("alert").getByText(/Check its server URL and DNS/).waitFor();
+  assert.ok(await inboxTarget.getByText("Disabled", { exact: true }).isVisible());
+  f.dnsStatus = 0;
+  const enabling = requestOf(page, "PATCH", targetPath);
+  await inboxTarget.getByRole("button", { name: "Enable Fixture inbox" }).click();
+  const enabled = await enabling;
+  assert.equal(enabled.status(), 204);
+  assert.deepEqual(enabled.request().postDataJSON(), { enabled: true });
+  await inboxTarget.getByText("Enabled", { exact: true }).waitFor();
 
   const ciphertext = await f.encrypted({ broker_host: providerHost, broker_port: 1883, topic: "old" });
   await f.db.prepare(`
@@ -332,8 +374,34 @@ test("the built dashboard manages real D1 and scheduled delivery at one origin",
   let persisted = await f.db.prepare("SELECT id, status FROM deliveries WHERE message_id = ?1").bind(receipt.message_id).first();
   assert.equal(persisted.status, "pending");
 
-  // The actual scheduler drives the delivery to terminal failure under a fixed test clock.
-  for (let attempt = 0; attempt < 5; attempt++) {
+  // The real scheduler changes attempt details even when the summary stays in retry.
+  await f.scheduled();
+  f.advance(60);
+  await detail.getByText(/^1 attempt · Next attempt /).waitFor();
+  const browserReceiptRow = page.getByRole("region", { name: "Message history" })
+    .getByRole("button", { name: new RegExp(title) });
+  await browserReceiptRow.getByText("Retry scheduled", { exact: true }).waitFor();
+
+  // Do not let a history poll see the second attempt's transient sending state.
+  const historyRequests = new URL("/api/messages?**", f.base).href;
+  const secondScanFinished = Promise.withResolvers();
+  const waitForSecondScan = async (route) => {
+    await secondScanFinished.promise;
+    await route.fallback();
+  };
+  await page.route(historyRequests, waitForSecondScan);
+  try {
+    await f.scheduled();
+    f.advance(60);
+  } finally {
+    secondScanFinished.resolve();
+    await page.unroute(historyRequests, waitForSecondScan);
+  }
+  await detail.getByText(/^2 attempts · Next attempt /).waitFor();
+  assert.ok(await browserReceiptRow.getByText("Retry scheduled", { exact: true }).isVisible());
+
+  // The scheduler drives the delivery to terminal failure under a fixed test clock.
+  for (let attempt = 2; attempt < 5; attempt++) {
     await f.scheduled();
     f.advance(60);
   }
@@ -341,7 +409,7 @@ test("the built dashboard manages real D1 and scheduled delivery at one origin",
   assert.equal(persisted.status, "failed");
   assert.equal(persisted.attempts, 5);
   assert.equal(f.providerCalls.length, 5);
-  assert.deepEqual(f.providerCalls[0], { title, message: body, topic: "browser-tests", priority: 4 });
+  assert.deepEqual(f.providerCalls[0], { title, message: body, topic: "browser-tests-updated", priority: 4 });
 
   await seedOlderHistory(f, target.id);
   const firstPage = (deliveryStatus) => requestOf(page, "GET", "/api/messages", (url) =>
@@ -505,6 +573,161 @@ test("the built dashboard manages real D1 and scheduled delivery at one origin",
 
   t.diagnostic("Built JS/CSS and JSON 404 at one origin; empty scheduled scan wrote a healthy heartbeat.");
   t.diagnostic("Browser verified login, target and rules, auto-opened literal receipt, 50-item paging, and stale detail cancellation.");
+  t.diagnostic("Target disable worked during simulated DNS failure, preserved the newer topic, and enable waited for valid DNS.");
+  t.diagnostic("Open detail advanced from 1 to 2 attempts while the history row stayed Retry scheduled.");
   t.diagnostic("Failed deliveries found an older receipt from page one; changing filters reset paging; after retry, open detail updated from Queued to Delivered while the receipt stayed out of filtered history.");
   t.diagnostic("Controlled provider returned 5 failures, followed by one successful retry; cleanup removed 1 and preserved unfinished records; Worker 401 cleared the session.");
+});
+
+async function composerFixture(t) {
+  const f = await fixture(t);
+  const created = await fetch(new URL("/api/targets", f.base), {
+    method: "POST",
+    headers: { authorization: `Bearer ${f.admin}`, "content-type": "application/json" },
+    body: JSON.stringify({
+      name: "Fixture inbox", kind: "ntfy", is_default: true,
+      config: { server_base_url: `https://${providerHost}/notify`, topic: "browser-tests" },
+    }),
+  });
+  assert.equal(created.status, 201);
+  const target = await created.json();
+
+  const browser = await chromium.launch({
+    executablePath: browserPath,
+    args: ["--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"],
+  });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, serviceWorkers: "block" });
+  page.setDefaultTimeout(7_500);
+  await page.context().route("**/*", (route) =>
+    new URL(route.request().url()).origin === f.base.origin ? route.continue() : route.abort("blockedbyclient"));
+  await page.addInitScript(({ name, token }) => sessionStorage.setItem(name, token), { name: tokenStorage, token: f.admin });
+  await page.goto(f.base.href);
+
+  const navigation = page.getByRole("navigation");
+  const openComposer = navigation.getByRole("button", { name: "Send message" });
+  const title = page.getByLabel(/^Title/);
+  const body = page.getByRole("textbox", { name: /^Message/ });
+  const store = page.getByRole("button", { name: "Store and queue" });
+  const confirmationError = page.getByRole("alert").filter({ hasText: /Storage wasn’t confirmed.*draft unchanged/ });
+  const detail = page.getByRole("region", { name: "Message detail", exact: true });
+  const storedReceipts = () => f.db.prepare(`
+    SELECT m.id, m.body, COUNT(d.id) AS deliveries FROM messages AS m
+    LEFT JOIN deliveries AS d ON d.message_id = m.id GROUP BY m.id ORDER BY m.body
+  `).all().then(({ results }) => results);
+  const dropConfirmation = async () => {
+    await page.route(new URL("/api/messages", f.base).href, async (route) => {
+      // Commit against D1, then lose the confirmation before the browser sees it.
+      await route.fetch();
+      await route.abort("connectionreset");
+    }, { times: 1 });
+    await store.click();
+    await confirmationError.waitFor();
+  };
+  async function recover(id, name) {
+    const recovery = requestOf(page, "POST", "/api/messages");
+    await store.click();
+    const recovered = await recovery;
+    assert.equal(recovered.status(), 200);
+    assert.deepEqual(await recovered.json(), { message_id: id, duplicate: true });
+    await detail.getByRole("heading", { name }).waitFor();
+  }
+  return { f, target, page, navigation, openComposer, title, body, store, confirmationError, detail, storedReceipts, dropConfirmation, recover };
+}
+
+test("composer retries an unconfirmed receipt without queuing a second delivery", { timeout: 25_000 }, async (t) => {
+  const { page, openComposer, title, body, store, detail, storedReceipts, dropConfirmation, recover } = await composerFixture(t);
+  await openComposer.click();
+  await title.fill("Unconfirmed receipt");
+  await body.fill("First draft");
+  await dropConfirmation();
+  const [original] = await storedReceipts();
+  assert.ok(original);
+  assert.deepEqual({ body: original.body, deliveries: original.deliveries }, { body: "First draft", deliveries: 1 });
+  await recover(original.id, "Unconfirmed receipt");
+  assert.deepEqual(await storedReceipts(), [original]);
+
+  await openComposer.click();
+  await title.fill("Unconfirmed receipt");
+  await body.fill("First draft");
+  await dropConfirmation();
+  assert.equal((await storedReceipts()).length, 2, "a new send may intentionally repeat a confirmed message");
+  await title.fill("Edited submission");
+  await body.fill("Second draft");
+  const newSend = requestOf(page, "POST", "/api/messages");
+  await store.click();
+  assert.equal((await newSend).status(), 201);
+  await detail.getByRole("heading", { name: "Edited submission" }).waitFor();
+  assert.deepEqual((await storedReceipts()).map(({ body, deliveries }) => ({ body, deliveries })), [
+    { body: "First draft", deliveries: 1 }, { body: "First draft", deliveries: 1 }, { body: "Second draft", deliveries: 1 },
+  ]);
+});
+
+test("composer recovers an unchanged explicit receipt after its target becomes unavailable", { timeout: 25_000 }, async (t) => {
+  const { f, target, page, navigation, openComposer, title, body, store, storedReceipts, dropConfirmation, recover } = await composerFixture(t);
+  await navigation.getByRole("button", { name: "Targets", exact: true }).click();
+  await page.getByRole("heading", { name: "Fixture inbox" }).waitFor();
+  // Keep the loaded target list but make the workspace resource retry available inside the composer.
+  await page.route(new URL("/api/settings", f.base).href, (route) => route.fulfill({
+    status: 503, json: { detail: "settings_unavailable" },
+  }), { times: 1 });
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  const refresh = page.getByRole("alert").getByRole("button", { name: "Try again" });
+  await refresh.waitFor();
+
+  await openComposer.click();
+  await title.fill("Explicit unconfirmed receipt");
+  await body.fill("First draft");
+  await page.getByRole("radio", { name: "Choose specific targets" }).check();
+  await page.getByRole("checkbox", { name: /Fixture inbox/ }).check();
+  await dropConfirmation();
+  const [original] = await storedReceipts();
+  assert.ok(original);
+  assert.equal(original.deliveries, 1);
+
+  const disabled = await fetch(new URL(`/api/targets/${target.id}`, f.base), {
+    method: "PATCH",
+    headers: { authorization: `Bearer ${f.admin}`, "content-type": "application/json" },
+    body: JSON.stringify({ enabled: false }),
+  });
+  assert.equal(disabled.status, 204);
+  await refresh.click();
+  const unavailable = page.getByRole("checkbox", { name: /Fixture inbox Unavailable/ });
+  await unavailable.waitFor();
+  assert.ok(await unavailable.isChecked());
+  await body.fill("Modified draft");
+  assert.ok(await store.isDisabled(), "a changed draft must not bypass target availability");
+  await body.fill("First draft");
+  assert.ok(await store.isEnabled(), "the unchanged draft must be retryable with the original key");
+  await recover(original.id, "Explicit unconfirmed receipt");
+  assert.deepEqual(await storedReceipts(), [original]);
+});
+
+test("composer treats a successful HTTP response without receipt fields as unconfirmed", { timeout: 25_000 }, async (t) => {
+  const { f, page, openComposer, title, body, store, confirmationError, storedReceipts, recover } = await composerFixture(t);
+  await openComposer.click();
+  await title.fill("Missing receipt fields");
+  await body.fill("Keep this draft");
+  async function sendWithInvalidReceipt(json, expectedStatus) {
+    await page.route(new URL("/api/messages", f.base).href, async (route) => {
+      // Let the real worker commit, but give the browser a JSON document that is not a receipt.
+      const response = await route.fetch();
+      await route.fulfill({ status: response.status(), json });
+    }, { times: 1 });
+    const posting = requestOf(page, "POST", "/api/messages");
+    await store.click();
+    const response = await posting;
+    assert.equal(response.status(), expectedStatus);
+    assert.deepEqual(await response.json(), json);
+    await confirmationError.waitFor();
+    assert.equal(await body.inputValue(), "Keep this draft");
+  }
+  await sendWithInvalidReceipt({}, 201);
+  const [original] = await storedReceipts();
+  assert.ok(original);
+  assert.equal(original.deliveries, 1);
+  await sendWithInvalidReceipt({ message_id: original.id }, 200);
+  await sendWithInvalidReceipt({ message_id: " ", duplicate: true }, 200);
+  await recover(original.id, "Missing receipt fields");
+  assert.deepEqual(await storedReceipts(), [original]);
 });

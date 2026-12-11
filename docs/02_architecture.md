@@ -23,4 +23,6 @@ Rules, defaults, and target enablement affect new receipts. Later attempts use t
 
 A scheduled scan recovers expired leases and claims due deliveries up to the global concurrency limit. Claims increment attempt counts before network I/O. DNS checks and provider requests run outside D1 writes. A scan can record a result only while it still holds the unexpired lease; a result-write failure stops further claims in that scan. A future scan can recover unfinished work after lease expiry.
 
+Lease recovery and the `/health` due count use separate indexes for queued deliveries and active leases, without scanning terminal delivery history.
+
 Delivery is **at least once**. A provider can accept a request before Herald records the result; later recovery can send it again. Receipt idempotency does not cover provider effects. Automatic retries use bounded backoff, manual retry only reopens a failed delivery, and manual cleanup only removes fully delivered history past retention. Cleanup also ends the lifetime of those messages' idempotency keys. See [Data model](03_data_model.md) and [Operations](07_operations.md).

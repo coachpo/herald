@@ -106,12 +106,11 @@ export function useMessages(token: string, report: Report, refresh: number) {
   };
 }
 
-export function useMessageDetail(token: string, id: string | null, report: Report, refresh: number, followOffPage: boolean) {
+export function useMessageDetail(token: string, id: string | null, report: Report, refresh: number) {
   const read = useRead<Message>(token, id === null ? null : `/messages/${encodeURIComponent(id)}`, report, refresh);
-  // An open receipt can leave failed history as soon as its last failure is
-  // requeued. Follow active attempts there until they are terminal again.
+  // Attempts and retry times can change without changing the summary counts.
   const hasActiveDelivery = read.value?.deliveries.some(({ status }) =>
     status === "pending" || status === "sending" || status === "retry");
-  usePolling(read.load, followOffPage && hasActiveDelivery === true);
+  usePolling(read.load, hasActiveDelivery === true);
   return read;
 }

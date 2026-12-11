@@ -33,7 +33,7 @@ export function SendMessage({
         <section className="compose-form">
           {form.error && (
             <Feedback tone="error">
-              Couldn’t send the message. {form.error}
+              {form.error}
             </Feedback>
           )}
           <form
@@ -151,16 +151,18 @@ export function SendMessage({
                 )}
                 {!loading && form.explicit && !form.explicitReady && (
                   <p className="routing-help">
-                    {form.unavailableIds.length > 0
-                      ? "Deselect unavailable targets before sending."
-                      : form.available.length > 0
-                        ? "Choose at least one target."
-                        : "No available targets. Configure a supported target before selecting it."}
+                    {form.recovering
+                      ? "These targets are unavailable for new sends, but you can still retry this unchanged draft."
+                      : form.unavailableIds.length > 0
+                        ? "Deselect unavailable targets before sending."
+                        : form.available.length > 0
+                          ? "Choose at least one target."
+                          : "No available targets. Configure a supported target before selecting it."}
                   </p>
                 )}
               </fieldset>
             </fieldset>
-            {!loading && !form.available.length && (
+            {!loading && !form.available.length && !form.recovering && (
               <Feedback>
                 No available targets.{" "}
                 <button type="button" className="ghost" onClick={onTargets}>
@@ -170,14 +172,7 @@ export function SendMessage({
               </Feedback>
             )}
             <div className="form-actions">
-              <button
-                disabled={
-                  form.busy ||
-                  loading ||
-                  !form.body.trim() ||
-                  (form.explicit && !form.explicitReady)
-                }
-              >
+              <button disabled={form.busy || loading || !form.canSubmit}>
                 <Icon name="send" />
                 {form.busy ? "Storing…" : "Store and queue"}
               </button>

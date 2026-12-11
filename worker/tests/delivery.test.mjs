@@ -7,6 +7,7 @@ import { before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { Miniflare, Response as MiniflareResponse } from 'miniflare';
+import { deliveryPolicy } from '../src/delivery-policy.ts';
 import { encryptConfig } from '../src/security.ts';
 
 const migrations = new URL('../migrations/', import.meta.url);
@@ -421,6 +422,109 @@ test('empty scans are healthy; stale scheduling and D1 failures report different
   assert.equal(unavailable.status, 503);
   assert.equal(unavailable.payload.database, 'unavailable');
   t.diagnostic(JSON.stringify({ notScanned, active, stale, unavailable }));
+});
+
+test('claim and health read live work rather than terminal history', { timeout }, async (t) => {
+  const f = await fixture(t);
+  const { outputFiles: [storeModule] } = await build({
+    entryPoints: [fileURLToPath(new URL('../src/delivery-store.ts', import.meta.url))],
+    format: 'esm',
+    bundle: true,
+    write: false,
+  });
+  const { DeliveryStore } = await import(`data:text/javascript,${encodeURIComponent(storeModule.text)}`);
+  const targetId = await target(f);
+  const fingerprint = await f.db.prepare('SELECT fingerprint FROM target_config_key').first('fingerprint');
+  const options = { ...deliveryPolicy, now: f.now, fingerprint };
+  let rowsRead = 0;
+  const countRows = ({ rows_read }) => {
+    assert.ok(Number.isSafeInteger(rows_read), 'D1 did not report rows_read');
+    rowsRead += rows_read;
+  };
+  const store = new DeliveryStore({
+    prepare(sql) {
+      return {
+        bind(...args) {
+          const statement = f.db.prepare(sql).bind(...args);
+          return {
+            statement,
+            async first() {
+              // D1 first() drops metadata; read the same query through all().
+              const { results, meta } = await statement.all();
+              countRows(meta);
+              return results[0] ?? null;
+            },
+          };
+        },
+      };
+    },
+    async batch(statements) {
+      const results = await f.db.batch(statements.map(({ statement }) => statement));
+      for (const { meta } of results) countRows(meta);
+      return results;
+    },
+  });
+  const measureEmptyQueue = async () => {
+    rowsRead = 0;
+    assert.equal((await store.health(f.now)).due_count, 0);
+    const health = rowsRead;
+    rowsRead = 0;
+    assert.deepEqual(await store.claim(options), []);
+    return { health, claim: rowsRead };
+  };
+
+  const emptyHistory = await measureEmptyQueue();
+  const historySize = 2_000;
+  await f.db.batch([
+    f.db.prepare(`
+      WITH RECURSIVE history(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM history WHERE n < ?1)
+      INSERT INTO messages (id, title, body, priority, received_at, content_hash)
+      SELECT 'history-' || n, '', 'completed', 3, ?2, 'unused' FROM history
+    `).bind(historySize, f.now - retentionSeconds - 1),
+    f.db.prepare(`
+      INSERT INTO deliveries (id, message_id, target_id, target_name, kind, status, attempts, cycle_attempts,
+                              available_at, created_at, updated_at, completed_at)
+      SELECT id, id, ?, 'ntfy', 'ntfy', 'sent', 1, 1, received_at, received_at, received_at, received_at
+      FROM messages
+    `).bind(targetId),
+  ]);
+  const retainedHistory = await measureEmptyQueue();
+  t.diagnostic(JSON.stringify({ historySize, rowsRead: { emptyHistory, retainedHistory } }));
+  assert.deepEqual(retainedHistory, emptyHistory);
+
+  const max = deliveryPolicy.maxAttempts;
+  const scenarios = [
+    ['ready', 'pending', 0, f.now, null],
+    ['backoff', 'retry', 1, f.now + 1, null],
+    ['exhausted', 'retry', max, f.now + 1, null],
+    ['expired', 'sending', 1, f.now, f.now],
+    ['missing-expiry', 'sending', max, f.now, null],
+    ['unexpired', 'sending', 1, f.now, f.now + 1],
+  ];
+  for (const [body, status, attempts, availableAt, expiresAt] of scenarios) {
+    const message = await submit(f, body);
+    await f.db.prepare(`
+      UPDATE deliveries SET status = ?1, attempts = ?2, cycle_attempts = ?2, available_at = ?3,
+          lease_expires_at = ?4, lease_token = CASE WHEN ?1 = 'sending' THEN 'old-lease' END
+      WHERE message_id = ?5
+    `).bind(status, attempts, availableAt, expiresAt, message).run();
+  }
+  assert.equal((await store.health(f.now)).due_count, 3);
+  const claims = await store.claim(options);
+  assert.deepEqual(claims.map(({ message, attempts }) => [message.body, attempts]).sort(), [
+    ['expired', 2], ['ready', 1],
+  ]);
+  assert.equal((await store.health(f.now)).due_count, 0);
+  const { results } = await f.db.prepare(`
+    SELECT m.body, d.status, d.last_error FROM deliveries d JOIN messages m ON m.id = d.message_id
+    WHERE m.body IN ('backoff', 'exhausted', 'missing-expiry', 'unexpired') ORDER BY m.body
+  `).all();
+  assert.deepEqual(results, [
+    { body: 'backoff', status: 'retry', last_error: null },
+    { body: 'exhausted', status: 'failed', last_error: 'attempts_exhausted' },
+    { body: 'missing-expiry', status: 'failed', last_error: 'interrupted' },
+    { body: 'unexpired', status: 'sending', last_error: null },
+  ]);
 });
 
 test('wrong encryption key cannot claim tasks or advance scan health', { timeout }, async (t) => {

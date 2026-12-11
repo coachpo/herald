@@ -106,21 +106,15 @@ export function useTargets({ token, reload, report }: UseTargetsOptions) {
     setListError("");
     setNotice("");
     try {
-      await api<Target>(token, `/targets/${target.id}`, {
-        method: "PUT",
-        body: JSON.stringify(
-          targetPayload({
-            name: target.name,
-            kind: target.kind,
-            config: target.config,
-            is_default: target.is_default,
-            enabled: !target.enabled,
-          }),
-        ),
+      await api<void>(token, `/targets/${encodeURIComponent(target.id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ enabled: !target.enabled }),
       });
     } catch (error) {
       report(error);
-      setListError(targetWriteError(error));
+      setListError(!target.enabled && error instanceof ApiError && error.status === 422 && error.message === "validation_error"
+        ? "Couldn’t validate this target’s saved configuration. Check its server URL and DNS, or edit the target settings before enabling."
+        : targetWriteError(error));
       setBusy(null);
       return;
     }

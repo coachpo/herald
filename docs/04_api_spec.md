@@ -42,6 +42,8 @@ Target management supports three kinds for creation and updates:
 
 Target secrets are omitted in responses. On a same-kind update, omit an unchanged secret to preserve it. Changing kind requires the new kind's configuration and is rejected if unfinished work exists. Disabling a target excludes it from new receipts but does not cancel accepted deliveries. Deletion returns `409 target_referenced_by_routing` if any rule references it, including a disabled rule, or `409 target_has_unfinished_deliveries` if it still has unfinished work.
 
+Use `PATCH /api/targets/{target_id}` with `{"enabled": false}` or `{"enabled": true}` to change only the target's availability for new receipts. It returns `204` with no body and leaves the saved destination, credentials, and default setting unchanged. Disabling does not resolve the destination. Enabling validates the current saved configuration and DNS before changing availability; invalid configurations or DNS failures return `422`. If a concurrent edit replaces the configuration during validation, enabling returns `409 target_changed`; reload before trying again. An unknown target returns `404 target_not_found`.
+
 Only public domain names on HTTP port 80 or HTTPS port 443 are supported. New MQTT, IP literals, and non-default ports return `422 unsupported_target`. An unsupported record already present in D1 remains visible with `delivery_error: "unsupported_target"`; it is unavailable for new receipts. A job already queued for such a target is marked `failed` with `last_error: "unsupported_target"`, without sending or rerouting. See [Security](06_security_privacy.md) for DNS and redirect checks.
 
 ## Routing configuration
