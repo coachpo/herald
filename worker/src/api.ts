@@ -181,9 +181,12 @@ const settingsSchema = z.object({
 });
 const pageLimit = z.int().min(1).max(historyPageSize.max).default(historyPageSize.default);
 const pageCursor = z.string().max(cursorMaxLength).regex(cursorAlphabet);
+const deliveryStatusParam = "delivery_status";
+const pageDeliveryStatus = z.literal("failed");
 const pageQuery = [
   { name: "limit", description: "Number of message summaries to return.", schema: pageLimit },
-  { name: "before", description: "Opaque next_cursor from a previous page.", schema: pageCursor },
+  { name: "before", description: "Opaque next_cursor from a previous page with the same filter.", schema: pageCursor },
+  { name: deliveryStatusParam, description: "Include only messages with at least one currently failed delivery. Omit for all messages.", schema: pageDeliveryStatus },
 ];
 const messageFields = { id: z.string(), priority: z.int().min(1).max(5), received_at: z.iso.datetime() };
 const statusCount = z.int().nonnegative();
@@ -219,7 +222,15 @@ function messagePageQuery(url: string) {
   if (!limit.success) throw new ApiError("invalid_page_size", 400);
   const cursors = params.getAll("before");
   if (cursors.length > 1) throw new ApiError("invalid_cursor", 400);
-  return { limit: limit.data, before: cursors.length ? decodeCursor(cursors[0]) : undefined };
+  const statuses = params.getAll(deliveryStatusParam);
+  if (statuses.length > 1 || (statuses.length === 1 && !pageDeliveryStatus.safeParse(statuses[0]).success)) {
+    throw new ApiError("invalid_delivery_status", 400);
+  }
+  return {
+    limit: limit.data,
+    before: cursors.length ? decodeCursor(cursors[0]) : undefined,
+    onlyFailed: statuses.length === 1,
+  };
 }
 
 const routes: Route[] = [
@@ -278,11 +289,10 @@ const routes: Route[] = [
     queryParameters: pageQuery,
     responses: {
       200: { description: "A page in descending receipt order", schema: messagePageSchema },
-      400: errorResult("Invalid page size or cursor"),
+      400: errorResult("Invalid page size, cursor, or delivery status filter"),
     },
     async handle(request, { history }) {
-      const { limit, before } = messagePageQuery(request.url);
-      return Response.json(await history.list(limit, before), privateRead);
+      return Response.json(await history.list(messagePageQuery(request.url)), privateRead);
     },
   },
   {

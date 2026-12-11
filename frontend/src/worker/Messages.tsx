@@ -27,7 +27,6 @@ export function Messages({
   onCompose,
   receiptId,
 }: MessagesProps) {
-  const [onlyFailed, setOnlyFailed] = useState(false);
   const [selectedId, setSelectedId] = useState(receiptId);
   const [detailOpen, setDetailOpen] = useState(receiptId !== null);
   const compact = useSyncExternalStore(subscribeLayout, isCompact);
@@ -39,31 +38,31 @@ export function Messages({
   const [retrying, setRetrying] = useState<string | null>(null);
   const retryRequest = useRef<AbortController | null>(null);
   const history = useMessages(token, report, refresh);
-  const { page, loading, error, refreshing, updatedAt } = history;
-  const failures = page.messages.filter((message) => message.delivery_counts.failed > 0);
-  const visible = onlyFailed ? failures : page.messages;
-  const currentId = selectedId ?? visible[0]?.id ?? null;
+  const { page, onlyFailed, loading, error, refreshing, updatedAt } = history;
+  const currentId = selectedId ?? page.messages[0]?.id ?? null;
   const detailId = !compact || detailOpen ? currentId : null;
-  const detail = useMessageDetail(token, detailId, report, refresh);
-  const { load: loadDetail } = detail;
   const summaryCounts = page.messages.find((message) => message.id === detailId)?.delivery_counts;
   const stamp = summaryCounts ? JSON.stringify(summaryCounts) : null;
+  const detail = useMessageDetail(token, detailId, report, refresh, onlyFailed && stamp === null);
+  const { load: loadDetail } = detail;
   const lastSummary = useRef<{ id: string | null; stamp: string | null }>(null);
 
   useEffect(() => {
-    // Poll summaries, not the full body. Refresh the selected detail when the
-    // observed delivery counts change.
+    // Refresh detail when its summary counts change, including when a receipt
+    // enters or leaves the current page of failed deliveries.
     const previous = lastSummary.current;
     lastSummary.current = { id: detailId, stamp };
-    if (previous?.id === detailId && previous.stamp && stamp && previous.stamp !== stamp) {
+    if (previous?.id === detailId && previous.stamp !== stamp && (onlyFailed || (previous.stamp && stamp))) {
       void loadDetail();
     }
-  }, [detailId, stamp, loadDetail]);
+  }, [detailId, stamp, onlyFailed, loadDetail]);
 
   useEffect(() => () => retryRequest.current?.abort(), []);
 
   const retry = async (id: string) => {
     if (retryRequest.current) return;
+    // Keep an automatically selected detail visible if retry removes its row.
+    if (onlyFailed) setSelectedId(detailId);
     const controller = new AbortController();
     retryRequest.current = controller;
     setRetrying(id);
@@ -95,7 +94,7 @@ export function Messages({
   };
   const filter = (failed: boolean) => {
     if (onlyFailed === failed) return;
-    setOnlyFailed(failed);
+    history.filter(failed);
     resetSelection();
   };
   const reload = () => {
@@ -111,7 +110,7 @@ export function Messages({
     });
   };
   const messageList = loading && page.messages.length === 0 ? (
-    <div className="message-skeleton" role="status" aria-label="Loading messages">
+    <div className="message-skeleton" aria-hidden="true">
       <span>Loading your inbox…</span>
       {[0, 1, 2].map((row) => (
         <div className="skeleton-row" key={row}>
@@ -121,31 +120,33 @@ export function Messages({
         </div>
       ))}
     </div>
-  ) : visible.length === 0 ? (
+  ) : page.messages.length === 0 ? (
     <section className="empty-state">
       <Icon name="inbox" size={28} />
       <h2>
-        {onlyFailed
-          ? "No failed deliveries on this page"
-          : error
-            ? "Messages unavailable"
+        {error
+          ? "Messages unavailable"
+          : onlyFailed
+            ? history.before ? "No older failed deliveries" : "No failed deliveries"
             : "Your inbox is ready"}
       </h2>
       <p className="muted">
-        {onlyFailed
-          ? "Other pages may still contain failed deliveries. Browse older history or view all messages."
-          : error
-            ? "Try refreshing to load your message history."
+        {error
+          ? "Try refreshing to load your message history."
+          : onlyFailed
+            ? history.before
+              ? "Check newer messages for failed deliveries."
+              : "Messages appear here when a delivery fails and Herald stops retrying it automatically."
             : "Send your first message, or connect a script with your ingest token."}
       </p>
       <button
         className="secondary"
-        onClick={onlyFailed ? () => filter(false) : error ? reload : onCompose}
+        onClick={error ? reload : onlyFailed ? () => filter(false) : onCompose}
       >
-        {onlyFailed ? "View all messages" : error ? "Refresh messages" : "Send a message"}
+        {error ? "Refresh messages" : onlyFailed ? "View all messages" : "Send a message"}
       </button>
     </section>
-  ) : visible.map((message) => {
+  ) : page.messages.map((message) => {
     const summary = deliverySummary(message.delivery_counts);
     return (
       <button
@@ -195,18 +196,18 @@ export function Messages({
         </button>
       </div>
       <div className="history-toolbar">
-        <div className="filter-tabs" aria-label="Message filters">
+        <div className="filter-tabs" role="group" aria-label="Message filters">
           <button
             aria-pressed={!onlyFailed}
             onClick={() => filter(false)}
           >
-            All messages <span>{page.messages.length}</span>
+            All messages
           </button>
           <button
             aria-pressed={onlyFailed}
             onClick={() => filter(true)}
           >
-            Failed on this page <span>{failures.length}</span>
+            Failed deliveries
           </button>
         </div>
         <button
@@ -220,10 +221,12 @@ export function Messages({
         </button>
       </div>
       <div className="history-meta small muted">
-        <span>
+        <span role="status">
           {loading
             ? "Loading messages…"
-            : `${visible.length} message${visible.length === 1 ? "" : "s"} on this page`}
+            : error && !updatedAt
+              ? "Messages unavailable"
+              : `${page.messages.length} message${page.messages.length === 1 ? "" : "s"} on this page`}
           {history.before ? " · Older history" : " · Latest history"}
         </span>
         <span>
@@ -241,7 +244,7 @@ export function Messages({
       )}
       {notice && <Feedback tone="info">{notice}</Feedback>}
       {retryError && <Feedback tone="error">Couldn’t retry the delivery. {retryError}</Feedback>}
-      {visible.length > 0 || detailId !== null ? (
+      {page.messages.length > 0 || detailId !== null ? (
         <div className={`inbox-layout${detailOpen ? " has-detail" : ""}`}>
           <section className="message-list" aria-label="Message history">
             {messageList}

@@ -12,6 +12,7 @@ type RoutingDecision = {
 };
 type Counts = Record<DeliveryRow["status"], number>;
 type SummaryRow = Omit<MessageRow, "title" | "body"> & Counts & { title_preview: string; body_preview: string };
+type HistoryQuery = { limit: number; before?: HistoryCursor; onlyFailed: boolean };
 
 function receivedAt(seconds: number): string {
   return new Date(seconds * 1000).toISOString();
@@ -25,15 +26,21 @@ function decisionView(record: DecisionRow): RoutingDecision {
 export class MessageHistory {
   constructor(private readonly db: D1Database) {}
 
-  async list(limit: number, before?: HistoryCursor) {
+  async list({ limit, before, onlyFailed }: HistoryQuery) {
+    // Keep the failed-page lookup driven by its ordered receipt index. The
+    // outer join still counts all deliveries on each selected receipt.
+    const source = onlyFailed
+      ? "failed_messages AS failed CROSS JOIN messages AS receipt ON receipt.id = failed.id"
+      : "messages AS receipt";
+    const position = onlyFailed ? "failed" : "receipt";
     const { results } = await d1(() => this.db.prepare(`
       WITH page AS (
-        SELECT id, received_at, priority,
-               substr(title, 1, ${previewLength}) AS title_preview,
-               substr(body, 1, ${previewLength}) AS body_preview
-        FROM messages
-        ${before ? "WHERE (received_at, id) < (?2, ?3)" : ""}
-        ORDER BY received_at DESC, id DESC
+        SELECT receipt.id, receipt.received_at, receipt.priority,
+               substr(receipt.title, 1, ${previewLength}) AS title_preview,
+               substr(receipt.body, 1, ${previewLength}) AS body_preview
+        FROM ${source}
+        ${before ? `WHERE (${position}.received_at, ${position}.id) < (?2, ?3)` : ""}
+        ORDER BY ${position}.received_at DESC, ${position}.id DESC
         LIMIT ?1
       )
       SELECT page.*,

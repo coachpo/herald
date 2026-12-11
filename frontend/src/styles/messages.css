@@ -28,12 +28,6 @@
   border-bottom-color: var(--text);
   font-weight: 500;
 }
-.filter-tabs button span {
-  font-size: 12px;
-  background: var(--raised);
-  padding: 0 5px;
-  border-radius: 4px;
-}
 .history-meta {
   display: flex;
   justify-content: space-between;

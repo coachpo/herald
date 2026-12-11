@@ -69,32 +69,49 @@ function useRead<T>(token: string, path: string | null, report: Report, refresh:
 
 const emptyPage: MessagePage = { messages: [], next_cursor: null };
 
-export function useMessages(token: string, report: Report, refresh: number) {
-  const [cursors, setCursors] = useState<string[]>([]);
-  const before = cursors[cursors.length - 1];
-  const query = new URLSearchParams({ limit: "50" });
-  if (before) query.set("before", before);
-  const read = useRead<MessagePage>(token, `/messages?${query}`, report, refresh);
-  const { load } = read;
-  const page = read.value ?? emptyPage;
-
+function usePolling(load: (background: boolean) => Promise<void>, active: boolean) {
   useEffect(() => {
+    if (!active) return;
     const interval = window.setInterval(() => void load(true), 4000);
     return () => window.clearInterval(interval);
-  }, [load]);
+  }, [active, load]);
+}
+
+export function useMessages(token: string, report: Report, refresh: number) {
+  const [{ onlyFailed, cursors }, setHistory] = useState<{ onlyFailed: boolean; cursors: string[] }>({
+    onlyFailed: false,
+    cursors: [],
+  });
+  const before = cursors[cursors.length - 1];
+  const query = new URLSearchParams({ limit: "50" });
+  if (onlyFailed) query.set("delivery_status", "failed");
+  if (before) query.set("before", before);
+  const read = useRead<MessagePage>(token, `/messages?${query}`, report, refresh);
+  const page = read.value ?? emptyPage;
+  usePolling(read.load, true);
 
   return {
     ...read,
     page,
     before,
-    newer: () => setCursors((previous) => previous.slice(0, -1)),
+    onlyFailed,
+    filter: (failed: boolean) => setHistory((previous) => failed === previous.onlyFailed
+      ? previous
+      : { onlyFailed: failed, cursors: [] }),
+    newer: () => setHistory((previous) => ({ ...previous, cursors: previous.cursors.slice(0, -1) })),
     older: () => {
       const next = page.next_cursor;
-      if (next) setCursors((previous) => [...previous, next]);
+      if (next) setHistory((previous) => ({ ...previous, cursors: [...previous.cursors, next] }));
     },
   };
 }
 
-export function useMessageDetail(token: string, id: string | null, report: Report, refresh: number) {
-  return useRead<Message>(token, id === null ? null : `/messages/${encodeURIComponent(id)}`, report, refresh);
+export function useMessageDetail(token: string, id: string | null, report: Report, refresh: number, followOffPage: boolean) {
+  const read = useRead<Message>(token, id === null ? null : `/messages/${encodeURIComponent(id)}`, report, refresh);
+  // An open receipt can leave failed history as soon as its last failure is
+  // requeued. Follow active attempts there until they are terminal again.
+  const hasActiveDelivery = read.value?.deliveries.some(({ status }) =>
+    status === "pending" || status === "sending" || status === "retry");
+  usePolling(read.load, followOffPage && hasActiveDelivery === true);
+  return read;
 }

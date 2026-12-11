@@ -242,6 +242,10 @@ test("the built dashboard manages real D1 and scheduled delivery at one origin",
   assert.equal(session.status(), 200);
   assert.equal(await session.request().headerValue("cookie"), null);
   await page.getByRole("heading", { name: "Your inbox is ready" }).waitFor();
+  await page.getByRole("button", { name: "Failed deliveries", exact: true }).click();
+  await page.getByRole("heading", { name: "No failed deliveries", exact: true }).waitFor();
+  await page.getByRole("button", { name: "View all messages", exact: true }).click();
+  await page.getByRole("heading", { name: "Your inbox is ready" }).waitFor();
   assert.ok(await page.evaluate((name) => sessionStorage.getItem(name), tokenStorage) === f.admin);
   assert.equal(await page.evaluate((name) => localStorage.getItem(name), tokenStorage), null);
   const navigation = page.getByRole("navigation", { name: "Main navigation" });
@@ -340,24 +344,72 @@ test("the built dashboard manages real D1 and scheduled delivery at one origin",
   assert.deepEqual(f.providerCalls[0], { title, message: body, topic: "browser-tests", priority: 4 });
 
   await seedOlderHistory(f, target.id);
-  const latest = requestOf(page, "GET", "/api/messages", (url) => !url.searchParams.has("before"));
+  const firstPage = (deliveryStatus) => requestOf(page, "GET", "/api/messages", (url) =>
+    !url.searchParams.has("before") && url.searchParams.get("delivery_status") === deliveryStatus);
+  const latest = firstPage(null);
   await page.getByRole("button", { name: "Refresh messages", exact: true }).click();
   assert.equal((await latest).status(), 200);
   const history = page.getByRole("region", { name: "Message history", exact: true });
-  await history.getByRole("button", { name: /Earlier receipt 50/ }).waitFor();
+  const currentReceipt = history.getByRole("button", { name: new RegExp(title) });
+  const earlierFailed = history.getByRole("button", { name: /Earlier failed receipt/ });
+  const latestEarlier = history.getByRole("button", { name: /Earlier receipt 50/ });
+  const showFailed = page.getByRole("button", { name: "Failed deliveries", exact: true });
+  const showAll = page.getByRole("button", { name: "All messages", exact: true });
+  const olderButton = page.getByRole("button", { name: "Older messages", exact: true });
+  const newerButton = page.getByRole("button", { name: "Newer messages", exact: true });
+  await latestEarlier.waitFor();
   assert.equal(await history.getByRole("button").count(), 50);
-  const preview = await history.getByRole("button", { name: new RegExp(title) }).locator(".message-excerpt").textContent();
+  assert.equal(await earlierFailed.count(), 0);
+  const preview = await currentReceipt.locator(".message-excerpt").textContent();
   assert.ok(preview.length < body.length && !preview.includes("detail-only marker"));
-  await page.getByRole("button", { name: /Failed on this page/ }).click();
-  assert.equal(await history.getByRole("button").count(), 1);
-  const older = requestOf(page, "GET", "/api/messages", (url) => url.searchParams.has("before"));
-  await page.getByRole("button", { name: "Older messages" }).click();
+
+  const failed = firstPage("failed");
+  await showFailed.focus();
+  await showFailed.press("Space");
+  assert.equal((await failed).status(), 200);
+  await earlierFailed.waitFor();
+  assert.ok(await currentReceipt.isVisible());
+  assert.equal(await history.getByRole("button").count(), 2);
+  assert.equal(await showFailed.getAttribute("aria-pressed"), "true");
+  assert.ok(await olderButton.isDisabled());
+  if (screenshotDirectory) {
+    await page.evaluate(() => document.fonts.ready);
+    await page.screenshot({ path: join(screenshotDirectory, "herald-failed-1440.png"), animations: "disabled" });
+    for (const [width, height] of [[768, 1024], [390, 844]]) {
+      const compact = await context.newPage();
+      try {
+        await compact.setViewportSize({ width, height });
+        await compact.addInitScript(({ name, token }) => sessionStorage.setItem(name, token), { name: tokenStorage, token: f.admin });
+        await compact.goto(f.base.href);
+        await compact.getByRole("button", { name: "Failed deliveries", exact: true }).click();
+        await compact.getByRole("region", { name: "Message history" }).getByRole("button", { name: /Earlier failed receipt/ }).waitFor();
+        await compact.evaluate(() => document.fonts.ready);
+        await compact.screenshot({ path: join(screenshotDirectory, `herald-failed-${width}.png`), animations: "disabled" });
+      } finally {
+        await compact.close();
+      }
+    }
+  }
+
+  const all = firstPage(null);
+  await showAll.click();
+  assert.equal((await all).status(), 200);
+  await latestEarlier.waitFor();
+  assert.equal(await earlierFailed.count(), 0);
+  assert.equal(await history.getByRole("button").count(), 50);
+
+  const olderAll = () => requestOf(page, "GET", "/api/messages", (url) =>
+    url.searchParams.has("before") && !url.searchParams.has("delivery_status"));
+  const older = olderAll();
+  await olderButton.click();
   assert.equal((await older).status(), 200);
-  await history.getByRole("button", { name: /Earlier failed receipt/ }).waitFor();
-  assert.equal(await history.getByRole("button").count(), 1);
-  await page.getByRole("button", { name: "Newer messages" }).click();
-  await history.getByRole("button", { name: new RegExp(title) }).waitFor();
-  await page.getByRole("button", { name: /All messages/ }).click();
+  await earlierFailed.waitFor();
+  assert.equal(await history.getByRole("button").count(), 2);
+  assert.equal(await currentReceipt.count(), 0);
+  const newer = firstPage(null);
+  await newerButton.click();
+  assert.equal((await newer).status(), 200);
+  await latestEarlier.waitFor();
 
   // Hold a real response for one detail while the user changes selection.
   const held = Promise.withResolvers();
@@ -377,7 +429,7 @@ test("the built dashboard manages real D1 and scheduled delivery at one origin",
     }
   }, { times: 1 });
   try {
-    await history.getByRole("button", { name: /Earlier receipt 50/ }).click();
+    await latestEarlier.click();
     assert.equal(await held.promise, 200);
     await history.getByRole("button", { name: /Earlier receipt 49/ }).click();
     await detail.getByRole("heading", { name: "Earlier receipt 49", exact: true }).waitFor();
@@ -389,12 +441,22 @@ test("the built dashboard manages real D1 and scheduled delivery at one origin",
   assert.ok(await detail.getByRole("heading", { name: "Earlier receipt 49", exact: true }).isVisible());
   assert.equal(await detail.getByRole("heading", { name: "Earlier receipt 50", exact: true }).count(), 0);
 
-  await history.getByRole("button", { name: new RegExp(title) }).click();
+  const olderAgain = olderAll();
+  await olderButton.click();
+  assert.equal((await olderAgain).status(), 200);
+  await earlierFailed.waitFor();
+  const failedAfterPaging = firstPage("failed");
+  await showFailed.click();
+  assert.equal((await failedAfterPaging).status(), 200);
+  await currentReceipt.click();
+  await detail.getByRole("heading", { name: title, exact: true }).waitFor();
   const retry = requestOf(page, "POST", `/api/deliveries/${persisted.id}/retry`);
   await detail.getByRole("button", { name: "Retry failed delivery" }).click();
   assert.equal((await retry).status(), 200);
   await detail.getByRole("article").getByText("Queued", { exact: true }).waitFor();
-  await history.getByRole("button", { name: new RegExp(title) }).getByText("Queued", { exact: true }).waitFor();
+  await currentReceipt.waitFor({ state: "hidden" });
+  assert.ok(await earlierFailed.isVisible());
+  assert.ok(await detail.getByRole("heading", { name: title, exact: true }).isVisible());
   assert.deepEqual(await f.db.prepare("SELECT status, attempts, cycle_attempts FROM deliveries WHERE id = ?1").bind(persisted.id).first(),
     { status: "pending", attempts: 5, cycle_attempts: 0 });
 
@@ -403,6 +465,13 @@ test("the built dashboard manages real D1 and scheduled delivery at one origin",
   await f.scheduled();
   assert.equal(f.providerCalls.length, 6);
   assert.equal(await f.db.prepare("SELECT status FROM deliveries WHERE id = ?1").bind(persisted.id).first("status"), "sent");
+  await detail.locator(".detail-heading").getByText("Delivered", { exact: true }).waitFor();
+  assert.equal(await showFailed.getAttribute("aria-pressed"), "true");
+  assert.equal(await currentReceipt.count(), 0);
+  const allAfterDelivery = firstPage(null);
+  await showAll.click();
+  assert.equal((await allAfterDelivery).status(), 200);
+  await currentReceipt.getByText("Delivered", { exact: true }).waitFor();
 
   await navigation.getByRole("button", { name: "Connection" }).click();
   const snippet = page.locator("pre").filter({ hasText: /HERALD_INGEST_TOKEN/ });
@@ -435,6 +504,7 @@ test("the built dashboard manages real D1 and scheduled delivery at one origin",
   assert.deepEqual(pageErrors, []);
 
   t.diagnostic("Built JS/CSS and JSON 404 at one origin; empty scheduled scan wrote a healthy heartbeat.");
-  t.diagnostic("Browser verified login, target and rules, auto-opened literal receipt, 50-item paging, per-page failed filter, and stale detail cancellation.");
+  t.diagnostic("Browser verified login, target and rules, auto-opened literal receipt, 50-item paging, and stale detail cancellation.");
+  t.diagnostic("Failed deliveries found an older receipt from page one; changing filters reset paging; after retry, open detail updated from Queued to Delivered while the receipt stayed out of filtered history.");
   t.diagnostic("Controlled provider returned 5 failures, followed by one successful retry; cleanup removed 1 and preserved unfinished records; Worker 401 cleared the session.");
 });

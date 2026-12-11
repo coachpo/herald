@@ -1054,13 +1054,23 @@
           },
           {
             "name": "before",
-            "description": "Opaque next_cursor from a previous page.",
+            "description": "Opaque next_cursor from a previous page with the same filter.",
             "in": "query",
             "required": false,
             "schema": {
               "type": "string",
               "maxLength": 128,
               "pattern": "^[A-Za-z0-9_-]+$"
+            }
+          },
+          {
+            "name": "delivery_status",
+            "description": "Include only messages with at least one currently failed delivery. Omit for all messages.",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "const": "failed"
             }
           }
         ],
@@ -1171,7 +1181,7 @@
             }
           },
           "400": {
-            "description": "Invalid page size or cursor",
+            "description": "Invalid page size, cursor, or delivery status filter",
             "content": {
               "application/json": {
                 "schema": {

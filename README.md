@@ -6,6 +6,8 @@ Herald is a single-user notification inbox and durable forwarding service. A Clo
 
 A receipt succeeds only after the message, its routing decision, and all selected deliveries are committed. The dashboard shows delivery outcomes and can retry a terminal failure. Delivery is **at least once**: a provider may accept a request before Herald records the result.
 
+In **Messages**, select **Failed deliveries** to find terminal failures across all receipt history without paging through unrelated messages.
+
 ## Run locally
 
 Requires Node.js 24.22+ within the 24.x line and Corepack. From the repository root:

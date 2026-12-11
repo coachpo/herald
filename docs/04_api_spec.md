@@ -26,7 +26,11 @@ A new accepted message returns `201` with its `message_id` and `duplicate: false
 
 `GET /api/session` verifies the management token without setting a session cookie. `GET /api/settings` exposes the ingest path and delivery policy, not secrets.
 
-`GET /api/messages` returns title/body previews of at most 200 characters and counts by delivery state. It sorts by `(received_at, id)` descending, including when receipt times tie. Pass the previous page's opaque `next_cursor` as `before`; a null cursor is the end. `limit` defaults to 50 and accepts 1–100. Invalid limits or cursors return `400 invalid_page_size` or `400 invalid_cursor`. Use `GET /api/messages/{message_id}` for full content, its recorded routing decision, and individual delivery states. Unknown IDs return `404 message_not_found`. These four management reads set `Cache-Control: no-store` on successful responses.
+`GET /api/messages` returns title/body previews of at most 200 characters and counts by delivery state. It sorts by `(received_at, id)` descending, including when receipt times tie. Pass the previous page's opaque `next_cursor` as `before`, keeping the same filter; a null cursor is the end. `limit` defaults to 50 and accepts 1–100. Invalid limits or cursors return `400 invalid_page_size` or `400 invalid_cursor`.
+
+Add `delivery_status=failed` to list only receipts with at least one currently `failed` delivery anywhere in history. This filters before pagination and still counts every delivery state per receipt. A receipt with only `retry` jobs does not match, and it leaves the results once its last failed delivery is requeued. Each page reflects live state, not a frozen set. Omit the parameter for all receipts; empty, repeated, or unsupported values return `400 invalid_delivery_status`.
+
+Use `GET /api/messages/{message_id}` for full content, its recorded routing decision, and individual delivery states. Unknown IDs return `404 message_not_found`. These four management reads set `Cache-Control: no-store` on successful responses.
 
 Target management supports three kinds for creation and updates:
 
