@@ -1,8 +1,6 @@
-# Frontend
+# Dashboard
 
-The single HTML entry is in the Worker; use its build and local server instead of a separate frontend build or API proxy.
-
-- Keep HTTP requests same-origin with `credentials: "omit"`. Keep management tokens in sessionStorage under `herald_admin_token` and clear them on disconnect or `401`; never use localStorage for credentials.
-- Omit unchanged blank target secrets on update. Never render errors as HTML.
-- A receipt is not a successful delivery.
-- Keep history summaries separate from detail requests and preserve stale-response cancellation.
+- Use the Worker's [same-origin build](../worker/README.md), not a separate dev proxy.
+- Keep the [session token](src/worker/hooks/useSession.ts) in session storage or page memory, never local storage. Clear it on disconnect or 401, not on server configuration failure. See [access and errors](../docs/api.md#access-and-errors).
+- Render messages and errors as text. Offer manual retry only for failed jobs. Preserve [draft recovery](README.md#recovery) across navigation and cancel stale detail reads.
+- Do not turn blank secret inputs into explicit removals. Check the [destination change rules](../docs/api/targets.md#replacing-or-disabling-a-target).

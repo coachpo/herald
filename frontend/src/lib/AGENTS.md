@@ -1,5 +1,4 @@
-# API client and DTOs
+# API client
 
-The same-origin client preserves HTTP status in `ApiError` for `401` handling. Do not log request headers or tokens.
-
-Keep DTOs aligned with the [Worker OpenAPI](../../../docs/openapi.yaml), with distinct list-summary and detail types. The dashboard sends with the management token; ingestion has a separate token and endpoint.
+- Use `credentials: "omit"` on same-origin fetches and preserve HTTP status in `ApiError` even for non-JSON responses; [session handling](../../../docs/api.md#access-and-errors) depends on it.
+- Match the [OpenAPI](../../../docs/openapi.yaml) summary and detail types separately. The [health check](../../../docs/api/health.md) must read a structured 503 without sending a management token.

@@ -16,7 +16,7 @@ corepack pnpm@10.30.1 --dir worker install --frozen-lockfile
 corepack pnpm@10.30.1 --dir worker exec cf d1 migrations apply 00000000-0000-4000-8000-000000000001 --local
 ```
 
-Set the three [local test credentials](docs/07_operations.md#credentials), then run:
+Set the three [local test credentials](docs/operations.md#credentials), then run:
 
 ```sh
 corepack pnpm@10.30.1 --dir worker dev --host 127.0.0.1
@@ -41,8 +41,7 @@ The local server does not run the Cron schedule, so queued deliveries wait until
 
 ## Docs
 
-- [Dashboard: sending, retries, and target edits](frontend/README.md)
-- [Architecture](docs/02_architecture.md): receipt, scheduling, and delivery
-- [API](docs/04_api_spec.md) and [generated OpenAPI](docs/openapi.yaml)
-- [Security](docs/06_security_privacy.md): credentials, outbound checks, and privacy
-- [Operations](docs/07_operations.md): local startup, health, and recovery
+- [Worker](worker/README.md) · [Dashboard](frontend/README.md)
+- [Architecture and topic index](ARCHITECTURE.md) · [API](docs/api.md) · [Generated OpenAPI](docs/openapi.yaml)
+- [Operations](docs/operations.md) · [Security](docs/security.md)
+- [Contributing](CONTRIBUTING.md) · [Changes](CHANGELOG.md) · [Decisions](docs/adr/)

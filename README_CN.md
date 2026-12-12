@@ -16,7 +16,7 @@ corepack pnpm@10.30.1 --dir worker install --frozen-lockfile
 corepack pnpm@10.30.1 --dir worker exec cf d1 migrations apply 00000000-0000-4000-8000-000000000001 --local
 ```
 
-配置三项[本地测试凭据](docs/07_operations.md#credentials)，再运行：
+配置三项[本地测试凭据](docs/operations.md#credentials)，再运行：
 
 ```sh
 corepack pnpm@10.30.1 --dir worker dev --host 127.0.0.1
@@ -41,8 +41,7 @@ curl --fail-with-body -X POST http://127.0.0.1:5173/api/ingest \
 
 ## 文档
 
-- [仪表盘：发送、重试与目标编辑](frontend/README.md)
-- [架构](docs/02_architecture.md)：接收、调度与投递
-- [API](docs/04_api_spec.md)和[生成的 OpenAPI](docs/openapi.yaml)
-- [安全](docs/06_security_privacy.md)：凭据、出站校验与隐私
-- [运维](docs/07_operations.md)：本地启动、健康状态与恢复
+- [Worker](worker/README.md) · [仪表盘](frontend/README.md)
+- [架构与专题索引](ARCHITECTURE.md) · [API](docs/api.md) · [生成的 OpenAPI](docs/openapi.yaml)
+- [运维](docs/operations.md) · [安全](docs/security.md)
+- [贡献与验证](CONTRIBUTING.md) · [版本记录](CHANGELOG.md) · [决策](docs/adr/)

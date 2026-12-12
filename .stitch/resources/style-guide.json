@@ -1,6 +1,6 @@
 {
   "projectId": "5701621175042394082",
-  "source": "Stitch downloaded HTML head tokens; adapted semantic roles are in DESIGN.md and frontend/src/styles/tokens.css",
+  "source": "Stitch downloaded HTML head tokens; adapted semantic roles are in docs/dashboard-design.md and frontend/src/styles/tokens.css",
   "screens": {
     "compose-edit.html": {
       "colors": {

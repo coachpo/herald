@@ -1,12 +1,15 @@
 # Security and privacy
 
+> **读取时机**：修改凭据、目标校验、出站请求、管理会话或消息显示之前
+> **适用路径**：`worker/src/security.ts`、`worker/src/target-config.ts`、`worker/src/providers/**`、`frontend/src/worker/hooks/useSession.ts`、`frontend/src/worker/components/MessageDetail.tsx`
+
 One owner controls Herald with a high-entropy management bearer token. A distinct ingest token can submit messages but cannot read or manage the workspace. Herald hashes tokens before constant-time comparison. Bearer authentication does not encrypt transport: use HTTPS outside local loopback.
 
-Supply the three [Worker secrets](07_operations.md#credentials) through bindings. Preserve the matching key separately from D1 recovery data: changing it does not re-encrypt target rows, and a mismatched key stops claims while the database contains targets.
+Preserve the [matching key](operations.md#credentials) separately from D1 recovery data. Replacing the key does not re-encrypt target rows; a mismatched key stops claims while targets exist.
 
-Target configurations use AES-GCM in D1; read responses omit secret fields. Message bodies, target names, routing decisions, and history are not encrypted by the application. Restrict access to D1, its recovery data, and the key. Logs and errors must not contain tokens, decrypted configuration, payloads, or credential-bearing URLs. The provider client inspects only bounded Bark and ntfy error JSON to recognize known oversize errors; it never stores or returns raw provider response bodies.
+Only target configurations receive [application-level encryption](../worker/src/security.ts). D1 still contains message bodies, names, routing decisions and history. Restrict access to exports and backups. Keep request headers, tokens, decrypted configuration, payloads and credential-bearing URLs out of logs and errors. The provider client may inspect bounded error responses to identify oversize notifications, but must never store or return raw provider replies.
 
-The dashboard sends same-origin requests with cookies omitted. It retains the management token in session storage only and clears it on disconnect or `401`; if the browser blocks site storage, the token stays in the page's memory until it reloads and never falls back to local storage. It renders received messages as text, never HTML. The session, settings, and history GET responses use `Cache-Control: no-store`.
+The dashboard omits cookies. Disconnect and 401 clear the management token from session storage. If storage is blocked, the token lives only in page memory. Never fall back to local storage or interpret messages and errors as HTML.
 
 ## Outbound destinations
 
