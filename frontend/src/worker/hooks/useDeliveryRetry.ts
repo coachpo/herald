@@ -47,18 +47,22 @@ export function useDeliveryRetry({
   const outcome = useRef<HTMLDivElement>(null);
   useEffect(() => () => request.current?.abort(), []);
 
-  // Only reconcile the receipt we actually read. Other pages can still have
-  // eligible selections, even if a batch confirmation was lost.
+  // A changed status is local to one delivery. A cleared target ID also
+  // invalidates selections for that destination on other receipts.
   useEffect(() => {
     if (!message || action || !selection.length) return;
-    const eligible = new Set(message.deliveries
-      .filter(({ status, target_id }) => status === "failed" && target_id !== null)
-      .map(({ id }) => id));
-    const keep = (entry: RetrySelection) => entry.messageId !== message.id || eligible.has(entry.id);
-    if (!selection.every(keep)) {
-      setView((previous) => ({ ...previous, retrySelection: previous.retrySelection.filter(keep) }));
+    const deliveries = new Map(message.deliveries.map((delivery) => [delivery.id, delivery]));
+    const obsolete = new Set<RetrySelection>();
+    for (const entry of selection) {
+      if (entry.messageId !== message.id) continue;
+      const delivery = deliveries.get(entry.id);
+      if (delivery?.target_id === null) onMissing(entry.targetId);
+      else if (delivery?.status !== "failed") obsolete.add(entry);
     }
-  }, [message, selection, action, setView]);
+    if (obsolete.size) setView((previous) => ({
+      ...previous, retrySelection: previous.retrySelection.filter((entry) => !obsolete.has(entry)),
+    }));
+  }, [message, selection, action, onMissing, setView]);
 
   const clearSelection = () => {
     if (!request.current) setView((previous) => ({ ...previous, retrySelection: [] }));

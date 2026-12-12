@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { api, ApiError, errorText } from "../../lib/api";
 import { usePolling } from "../../hooks/usePolling";
-import type { Message, MessagePage } from "../../lib/types";
+import type { Message, MessagePage, Target } from "../../lib/types";
 
 type Report = (error: unknown) => void;
 type Read<T> = {
@@ -104,12 +104,48 @@ export type HistoryView = {
   /** The operator just opened this receipt, so its detail takes focus once loaded. */
   readonly focusDetail: boolean;
   readonly retrySelection: readonly RetrySelection[];
+  readonly missingTargetIds: ReadonlySet<string>;
 };
 
 export const latestHistory: HistoryView = {
   onlyFailed: false, cursors: [], selectedId: null, detailOpen: false, focusDetail: false,
-  retrySelection: [],
+  retrySelection: [], missingTargetIds: new Set(),
 };
+
+// Deletion keeps the failure count unchanged. Remember the IDs so an older
+// detail response cannot offer those deliveries for selection again.
+function withoutTargets(view: HistoryView, ids: Iterable<string>): HistoryView {
+  const missingTargetIds = new Set([...view.missingTargetIds, ...ids]);
+  if (missingTargetIds.size === view.missingTargetIds.size) return view;
+  return {
+    ...view,
+    missingTargetIds,
+    retrySelection: view.retrySelection.filter(({ targetId }) => !missingTargetIds.has(targetId)),
+  };
+}
+
+export function useHistoryView() {
+  const [history, setHistory] = useState<HistoryView>(latestHistory);
+  const selection = useRef(history.retrySelection);
+  useLayoutEffect(() => { selection.current = history.retrySelection; }, [history.retrySelection]);
+
+  const onTargetMissing = useCallback((targetId: string) => {
+    setHistory((previous) => withoutTargets(previous, [targetId]));
+  }, []);
+  // A list can predate a newly created target. Check only IDs selected before the read.
+  const reconcileTargets = useCallback(async (request: Promise<Target[] | undefined>) => {
+    const selected = selection.current;
+    const targets = await request;
+    if (targets && selected.length) {
+      const missing = new Set(selected.map(({ targetId }) => targetId));
+      for (const { id } of targets) missing.delete(id);
+      if (missing.size) setHistory((previous) => withoutTargets(previous, missing));
+    }
+    return targets;
+  }, []);
+
+  return { history, setHistory, onTargetMissing, reconcileTargets };
+}
 
 export function useMessages(
   token: string,
@@ -151,8 +187,20 @@ export function useMessages(
   };
 }
 
-export function useMessageDetail(token: string, id: string | null, report: Report, refresh: number) {
+export function useMessageDetail(
+  token: string, id: string | null, report: Report, refresh: number, missingTargetIds: ReadonlySet<string>,
+) {
   const read = useRead<Message>(token, id === null ? null : `/messages/${encodeURIComponent(id)}`, report, refresh);
+  const value = useMemo(() => {
+    const message = read.value;
+    if (!message || !missingTargetIds.size) return message;
+    return {
+      ...message,
+      deliveries: message.deliveries.map((delivery) =>
+        delivery.target_id !== null && missingTargetIds.has(delivery.target_id)
+          ? { ...delivery, target_id: null } : delivery),
+    };
+  }, [read.value, missingTargetIds]);
   // Attempts and retry times can change without changing the summary counts.
   const hasActiveDelivery = read.value?.deliveries.some(({ status }) =>
     status === "pending" || status === "sending" || status === "retry");
@@ -171,10 +219,5 @@ export function useMessageDetail(token: string, id: string | null, report: Repor
           : delivery),
     }));
   };
-  const markTargetDeleted = (targetId: string) => read.updateValue((message) => ({
-    ...message,
-    deliveries: message.deliveries.map((delivery) =>
-      delivery.target_id === targetId ? { ...delivery, target_id: null } : delivery),
-  }));
-  return { ...read, markQueued, markTargetDeleted };
+  return { ...read, value, markQueued };
 }

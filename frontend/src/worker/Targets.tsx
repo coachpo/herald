@@ -15,6 +15,7 @@ export interface TargetsProps {
   readonly token: string;
   readonly targets: readonly Target[];
   readonly reload: (signal?: AbortSignal) => Promise<Target[] | undefined>;
+  readonly onTargetMissing: (targetId: string) => void;
   readonly report: (error: unknown) => void;
   readonly loading?: boolean;
   readonly onRefresh?: () => void;
@@ -32,11 +33,12 @@ export function Targets({
   token,
   targets,
   reload,
+  onTargetMissing,
   report,
   loading = false,
   onRefresh,
 }: TargetsProps) {
-  const manager = useTargets({ token, reload, report, checkLatest: routing.checkLatest });
+  const manager = useTargets({ token, reload, report, checkLatest: routing.checkLatest, onMissing: onTargetMissing });
   const locked = manager.busy !== null || manager.needsRefresh || loading;
   const hints = useMemo(() => targetHints(targets), [targets]);
   const targetLabel = ({ id, name }: Target) => hints.has(id) ? `${name} · ${hints.get(id)}` : name;

@@ -75,6 +75,18 @@ The same local environment and base commit as above were used for a complete rer
 | Deleted target, single retry | A rejection removed the stale controls despite a failed detail read. |
 | Deleted target, batch retry | A skip identified the missing destination and cleared the retry selection despite a failed detail read. |
 
+### R04: cross-view batch selection (2026-12-12)
+
+The local build and complete [browser suite](../worker/tests/browser.e2e.mjs) exited 0: **43 passed, 0 failed, 0 skipped** on macOS 26.7.3 arm64, Node 24.23.0, pnpm 10.30.1, Miniflare 5.20261207.1 and Edge 159.0.4402.55. This was an uncommitted build based on `e65f555cbaed488a8b4eafb45c33018786c03cae`; passing commits are unchanged.
+
+| Scenario | Observed result |
+| --- | --- |
+| Delete in Targets, then return to the narrow list | A confirmed deletion followed by a 503 on refresh reduced three selections to one. The batch submitted only the surviving same-named target’s delivery ID. Both deleted-target failures stayed in history. |
+| Last selection | A blocked deletion (409) kept the selection. Successful deletion (204) removed the batch toolbar without reopening the receipt. |
+| Overlapping target reads | A list captured before target creation kept the later selections. A fresh list after deletion in another session removed only that target’s selections. |
+| Refresh completes in Messages | The open detail stopped offering the deleted target for reselection and kept the other delivery checked. |
+| Reopened receipt | A cleared target ID on one selected delivery also removed that target’s selection on another receipt. |
+
 ## Responsive redesign evidence
 
 The following results refer to the earlier synthetic dashboard fixture, not to the current Worker. The record was committed in `5a82c672932dff7fc4a7c8e73f8b3c216ed16b15`; it identifies neither the exact tested commit nor numeric command exit codes. It does not establish current visual coverage. Browser writes used synthetic data and intercepted requests. Testing used desktop Chromium/Edge viewports, not physical phones, Safari, Firefox or actual provider delivery.

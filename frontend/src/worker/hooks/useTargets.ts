@@ -22,7 +22,7 @@ interface UseTargetsOptions {
   readonly reload: (signal?: AbortSignal) => Promise<Target[] | undefined>;
   readonly checkLatest: RoutingManager["checkLatest"];
   readonly editContext?: string | null;
-  readonly onMissing?: (targetId: string) => void;
+  readonly onMissing: (targetId: string) => void;
   readonly report: (error: unknown) => void;
 }
 
@@ -35,13 +35,6 @@ function targetPayload(input: TargetInput, cleared: readonly string[]): TargetIn
     else if (typeof value === "string" && !value.trim()) delete config[key];
   }
   return { ...input, config };
-}
-
-function targetChanged(error: unknown): boolean {
-  return error instanceof ApiError && (
-    (error.status === 409 && error.message === "target_changed") ||
-    (error.status === 404 && error.message === "target_not_found")
-  );
 }
 
 // Matching a name cannot confirm creation: targets can share a name.
@@ -122,6 +115,15 @@ export function useTargets({ token, reload, checkLatest, report, editContext, on
     }
   };
 
+  const handleConflict = (target: Target, error: unknown) => {
+    if (!(error instanceof ApiError)) return;
+    if (error.status === 404 && error.message === "target_not_found") {
+      onMissing(target.id);
+      return "missing";
+    }
+    if (error.status === 409 && error.message === "target_changed") return "changed";
+  };
+
   const refreshConflict = async (message: string) => {
     try {
       await reload();
@@ -186,7 +188,7 @@ export function useTargets({ token, reload, checkLatest, report, editContext, on
         setEditor({ target: current });
         return;
       }
-      if (!current) onMissing?.(targetId);
+      if (!current) onMissing(targetId);
       setListError(current
         ? "This target is no longer supported, so it can’t be edited."
         : "This target no longer exists.");
@@ -225,7 +227,7 @@ export function useTargets({ token, reload, checkLatest, report, editContext, on
       const saved = await reload();
       if (saved) {
         const found = saved.find(({ id }) => id === target.id);
-        if (!found) onMissing?.(target.id);
+        if (!found) onMissing(target.id);
         latest = found && isEditableTarget(found) ? found : null;
       }
     } catch (error) {
@@ -288,11 +290,11 @@ export function useTargets({ token, reload, checkLatest, report, editContext, on
       await refreshAfterMutation();
     } catch (error) {
       report(error);
-      if (target && error instanceof ApiError && error.status === 404 && error.message === "target_not_found") {
-        onMissing?.(target.id);
+      const conflict = target && handleConflict(target, error);
+      if (target && conflict === "missing") {
         setEditor({ target, conflict: { latest: null } });
         await sync();
-      } else if (target && targetChanged(error)) {
+      } else if (target && conflict === "changed") {
         await reviewSavedSettings(target);
       } else setFormError(targetWriteError(error));
     } finally {
@@ -332,7 +334,7 @@ export function useTargets({ token, reload, checkLatest, report, editContext, on
       await refreshAfterMutation();
     } catch (error) {
       report(error);
-      if (targetChanged(error)) {
+      if (handleConflict(target, error)) {
         setDisabling(null);
         await refreshConflict("This target changed before its availability was saved.");
         return;
@@ -400,11 +402,12 @@ export function useTargets({ token, reload, checkLatest, report, editContext, on
         await refreshConflict("Couldn’t confirm deletion.");
         return;
       }
+      onMissing(deleting.id);
       setNotice({ tone: "success", text: "Target deleted. Delivery history is kept; failed deliveries can no longer be retried." });
       await refreshAfterMutation();
     } catch (error) {
       report(error);
-      if (targetChanged(error)) {
+      if (handleConflict(deleting, error)) {
         setDeleting(null);
         await refreshConflict("This target changed before it could be deleted.");
         return;

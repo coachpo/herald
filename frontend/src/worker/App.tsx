@@ -1,8 +1,8 @@
-import { useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { useSession } from "./hooks/useSession";
 import { useHealth } from "./hooks/useHealth";
 import { emptyComposer, type ComposerState } from "./hooks/useComposer";
-import { latestHistory, type HistoryView } from "./hooks/useMessages";
+import { latestHistory, useHistoryView } from "./hooks/useMessages";
 import { useTheme } from "../hooks/useTheme";
 import { useRouting } from "../hooks/useRouting";
 import { Messages } from "./Messages";
@@ -31,9 +31,15 @@ function Workspace({ session }: WorkspaceProps) {
   const health = useHealth();
   // Drafts and history position survive moving between views until disconnect.
   const [composer, setComposer] = useState<ComposerState>(emptyComposer);
-  const [history, setHistory] = useState<HistoryView>(latestHistory);
+  const { history, setHistory, onTargetMissing, reconcileTargets } = useHistoryView();
   const [location, setLocation] = useState<{ view: View; version: number }>({ view: "messages", version: 0 });
   const currentVersion = useRef(0);
+
+  const { reloadTargets } = session;
+  const refreshTargets = useCallback((signal?: AbortSignal) =>
+    reconcileTargets(reloadTargets(signal)), [reconcileTargets, reloadTargets]);
+  const refreshResources = () => void reconcileTargets(session.reloadResources());
+
   const { view, version } = location;
   const navigate = (next: View, receipt: string | null = null) => {
     if (view === next || currentVersion.current !== version) return;
@@ -68,7 +74,7 @@ function Workspace({ session }: WorkspaceProps) {
       </nav>
       <div className="work-sheet">
         {session.resourceError && (
-          <Feedback tone="error" onRetry={() => void session.reloadResources()}>
+          <Feedback tone="error" onRetry={refreshResources}>
             Couldn’t load targets or connection settings.{" "}
             {session.resourceError}
           </Feedback>
@@ -78,7 +84,8 @@ function Workspace({ session }: WorkspaceProps) {
             token={session.token}
             report={session.report}
             targets={session.targets}
-            reloadTargets={session.reloadTargets}
+            reloadTargets={refreshTargets}
+            onTargetMissing={onTargetMissing}
             routing={routing}
             health={health}
             view={history}
@@ -91,7 +98,7 @@ function Workspace({ session }: WorkspaceProps) {
             targets={session.targets}
             draft={composer}
             setDraft={setComposer}
-            reloadTargets={session.reloadTargets}
+            reloadTargets={refreshTargets}
             loading={session.resourcesLoading}
             report={session.report}
             onTargets={() => navigate("targets")}
@@ -102,10 +109,11 @@ function Workspace({ session }: WorkspaceProps) {
             routing={routing}
             token={session.token}
             targets={session.targets}
-            reload={session.reloadTargets}
+            reload={refreshTargets}
+            onTargetMissing={onTargetMissing}
             report={session.report}
             loading={session.resourcesLoading}
-            onRefresh={() => void session.reloadResources()}
+            onRefresh={refreshResources}
           />
         ) : (
           <Connection

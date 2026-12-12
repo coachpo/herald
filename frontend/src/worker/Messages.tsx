@@ -17,6 +17,7 @@ interface MessagesProps {
   readonly report: (error: unknown) => void;
   readonly targets: readonly Target[];
   readonly reloadTargets: (signal?: AbortSignal) => Promise<Target[] | undefined>;
+  readonly onTargetMissing: (targetId: string) => void;
   readonly routing: RoutingManager;
   readonly health: HealthState;
   readonly view: HistoryView;
@@ -37,6 +38,7 @@ export function Messages({
   report,
   targets,
   reloadTargets,
+  onTargetMissing,
   routing,
   health,
   view,
@@ -57,17 +59,11 @@ export function Messages({
   const detailId = !compact || detailOpen ? currentId : null;
   const summaryCounts = page.messages.find((message) => message.id === detailId)?.delivery_counts;
   const stamp = summaryCounts ? JSON.stringify(summaryCounts) : null;
-  const detail = useMessageDetail(token, detailId, report, refresh);
-  const invalidateTarget = (targetId: string) => {
-    detail.markTargetDeleted(targetId);
-    setView((previous) => ({
-      ...previous, retrySelection: previous.retrySelection.filter((entry) => entry.targetId !== targetId),
-    }));
-  };
+  const detail = useMessageDetail(token, detailId, report, refresh, view.missingTargetIds);
   const editor = useTargets({
     token, reload: reloadTargets, checkLatest: routing.checkLatest, report, editContext: detailId,
     onMissing: (targetId) => {
-      invalidateTarget(targetId);
+      onTargetMissing(targetId);
       setRefresh((value) => value + 1);
     },
   });
@@ -107,7 +103,7 @@ export function Messages({
   const retry = useDeliveryRetry({
     token, message: detail.value, selection: retrySelection, setView, report,
     beforeAttempt: keepReceipt,
-    onMissing: invalidateTarget,
+    onMissing: onTargetMissing,
     refresh: (queued) => {
       // Re-read the current page and selection, not the ones at button press.
       if (queued.length) detail.markQueued(queued);

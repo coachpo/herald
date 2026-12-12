@@ -1163,6 +1163,187 @@ test("deletion during repair invalidates the open failed delivery and its batch 
   assert.deepEqual(await f.db.prepare("SELECT target_id, status FROM deliveries").first(), { target_id: null, status: "failed" });
 });
 
+async function selectBatchAcrossReceipts({ f, target, page, detail }) {
+  const headers = { authorization: `Bearer ${f.admin}`, "content-type": "application/json" };
+  const created = await fetch(new URL("/api/targets", f.base), {
+    method: "POST", headers,
+    body: JSON.stringify({ name: target.name, kind: target.kind, config: { ...target.config, topic: "retiring" } }),
+  });
+  assert.equal(created.status, 201);
+  const retiring = await created.json();
+  const receipts = [
+    { title: "Retiring only", target_ids: [retiring.id] },
+    { title: "Both destinations", target_ids: [retiring.id, target.id] },
+  ];
+  for (const receipt of receipts) {
+    const response = await fetch(new URL("/api/messages", f.base), {
+      method: "POST", headers, body: JSON.stringify({ ...receipt, body: "x".repeat(4096) }),
+    });
+    assert.equal(response.status, 201);
+  }
+  await f.scheduled();
+  await page.getByRole("button", { name: "Failed deliveries", exact: true }).click();
+  for (const { title, target_ids } of receipts) {
+    await page.getByRole("button", { name: new RegExp(title) }).click();
+    const choices = detail.getByRole("checkbox", { name: "Select for batch retry" });
+    for (let i = 0; i < target_ids.length; i++) await choices.nth(i).check();
+    await detail.getByRole("button", { name: "Back to messages" }).click();
+  }
+  await page.getByText("3 failed deliveries selected", { exact: true }).waitFor();
+  return retiring;
+}
+
+test("deleting a target in Targets removes only its batch selections across receipts even if refresh fails", { timeout: 25_000 }, async (t) => {
+  const workspace = await composerFixture(t);
+  const { f, target, page, navigation } = workspace;
+  const retiring = await selectBatchAcrossReceipts(workspace);
+  const kept = await f.db.prepare("SELECT id FROM deliveries WHERE target_id = ?").bind(target.id).first("id");
+  await navigation.getByRole("button", { name: "Targets", exact: true }).click();
+  await page.getByRole("button", { name: /Delete Fixture inbox.*retiring/ }).click();
+  const dialog = page.getByRole("dialog", { name: "Delete delivery target?" });
+  await dialog.waitFor();
+  await page.route(new URL("/api/targets", f.base).href, (route) =>
+    route.fulfill({ status: 503, json: { detail: "storage_unavailable" } }), { times: 1 });
+  const removed = requestOf(page, "DELETE", `/api/targets/${retiring.id}`);
+  await dialog.getByRole("button", { name: "Delete target" }).click();
+  assert.equal((await removed).status(), 204);
+  await page.getByRole("alert").filter({ hasText: /Your change was saved/ }).waitFor();
+
+  // Return to the narrow list without opening either receipt to reconcile it.
+  await navigation.getByRole("button", { name: "Messages", exact: true }).click();
+  await page.getByRole("button", { name: /Retiring only/ }).waitFor();
+  const batch = page.getByRole("group", { name: "Batch retry" });
+  assert.equal(await batch.getByRole("status").innerText(), "1 failed delivery selected");
+  const retried = requestOf(page, "POST", "/api/deliveries/retry");
+  await batch.getByRole("button", { name: "Retry selected deliveries" }).click();
+  const response = await retried;
+  assert.deepEqual(response.request().postDataJSON(), { delivery_ids: [kept] });
+  assert.deepEqual(await response.json(), { results: [{ delivery_id: kept, status: "requeued" }] });
+  assert.equal(await f.db.prepare("SELECT COUNT(*) AS n FROM deliveries WHERE target_id IS NULL AND status = 'failed'").first("n"), 2);
+  assert.equal(f.providerCalls.length, 0);
+});
+
+test("the last batch selection survives a blocked deletion but not a confirmed deletion in Targets", { timeout: 25_000 }, async (t) => {
+  const { f, target, page, navigation, detail } = await composerFixture(t);
+  await seedOlderHistory(f, target.id);
+  await page.getByRole("button", { name: "Failed deliveries", exact: true }).click();
+  const row = page.getByRole("button", { name: /Earlier failed receipt/ });
+  await row.click();
+  await detail.getByRole("checkbox", { name: "Select for batch retry" }).check();
+  await detail.getByRole("button", { name: "Back to messages" }).click();
+  const messages = navigation.getByRole("button", { name: "Messages", exact: true });
+  const dialog = page.getByRole("dialog", { name: "Delete delivery target?" });
+  const remove = async () => {
+    await navigation.getByRole("button", { name: "Targets", exact: true }).click();
+    await page.getByRole("button", { name: "Delete Fixture inbox" }).click();
+    const response = requestOf(page, "DELETE", `/api/targets/${target.id}`);
+    await dialog.getByRole("button", { name: "Delete target" }).click();
+    return (await response).status();
+  };
+  assert.equal(await remove(), 409);
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await messages.click();
+  await page.getByText("1 failed delivery selected", { exact: true }).waitFor();
+
+  f.providerStatus = 204;
+  f.advance(86401);
+  await f.scheduled();
+  assert.equal(await remove(), 204);
+  await page.getByText(/Target deleted\./).waitFor();
+  await messages.click();
+  await row.waitFor();
+  assert.equal(await page.getByRole("group", { name: "Batch retry" }).count(), 0);
+  await row.click();
+  await detail.getByText(/This delivery can’t be retried/).waitFor();
+});
+
+async function deleteTargetElsewhere(f, target) {
+  const deleted = await fetch(new URL(`/api/targets/${target.id}`, f.base), {
+    method: "DELETE", headers: { authorization: `Bearer ${f.admin}` },
+  });
+  assert.equal(deleted.status, 204);
+}
+
+test("only a fresh target list can invalidate a batch selection after deletion elsewhere", { timeout: 25_000 }, async (t) => {
+  const workspace = await composerFixture(t);
+  const { f, page, navigation } = workspace;
+  const targets = navigation.getByRole("button", { name: "Targets", exact: true });
+  const messages = navigation.getByRole("button", { name: "Messages", exact: true });
+  const held = Promise.withResolvers(), release = Promise.withResolvers();
+  await page.route(new URL("/api/targets", f.base).href, async (route) => {
+    const response = await route.fetch();
+    held.resolve();
+    await release.promise;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  const delayed = requestOf(page, "GET", "/api/targets");
+  let retiring;
+  try {
+    await targets.click();
+    await held.promise;
+    await messages.click();
+    retiring = await selectBatchAcrossReceipts(workspace);
+    await navigation.getByRole("button", { name: "Connection" }).click();
+  } finally {
+    release.resolve();
+  }
+  await (await delayed).finished();
+  await messages.click();
+  const count = page.getByRole("group", { name: "Batch retry" }).getByRole("status");
+  assert.equal(await count.innerText(), "3 failed deliveries selected", "the delayed list predates the new target");
+
+  await deleteTargetElsewhere(f, retiring);
+  const refreshed = requestOf(page, "GET", "/api/targets");
+  await targets.click();
+  await (await refreshed).finished();
+  await messages.click();
+  await page.getByRole("button", { name: /Retiring only/ }).waitFor();
+  assert.equal(await count.innerText(), "1 failed delivery selected");
+});
+
+test("a target refresh completing back in Messages prevents reselecting a deleted target", { timeout: 25_000 }, async (t) => {
+  const workspace = await composerFixture(t);
+  const { f, page, navigation, detail } = workspace;
+  const retiring = await selectBatchAcrossReceipts(workspace);
+  await page.getByRole("button", { name: /Both destinations/ }).click();
+  const choices = detail.getByRole("checkbox", { name: "Select for batch retry" });
+  await choices.nth(1).waitFor();
+  const held = Promise.withResolvers(), release = Promise.withResolvers();
+  await page.route(new URL("/api/targets", f.base).href, async (route) => {
+    held.resolve();
+    await release.promise;
+    await route.continue();
+  }, { times: 1 });
+  try {
+    await navigation.getByRole("button", { name: "Targets", exact: true }).click();
+    await held.promise;
+    await navigation.getByRole("button", { name: "Messages", exact: true }).click();
+    await choices.nth(1).waitFor();
+    await deleteTargetElsewhere(f, retiring);
+  } finally {
+    release.resolve();
+  }
+  await page.getByText("1 failed delivery selected", { exact: true }).waitFor();
+  assert.equal(await choices.count(), 1, "the deleted target must not be selectable again");
+  assert.ok(await choices.isChecked());
+  await detail.getByText(/This delivery can’t be retried/).waitFor();
+});
+
+test("a deleted target on a reopened receipt invalidates its selections on other receipts", { timeout: 25_000 }, async (t) => {
+  const workspace = await composerFixture(t);
+  const { f, page, navigation, detail } = workspace;
+  const retiring = await selectBatchAcrossReceipts(workspace);
+  await page.getByRole("button", { name: /Retiring only/ }).click();
+  await detail.getByRole("checkbox", { name: "Select for batch retry" }).waitFor();
+  await navigation.getByRole("button", { name: "Connection" }).click();
+  await deleteTargetElsewhere(f, retiring);
+  await navigation.getByRole("button", { name: "Messages", exact: true }).click();
+  await detail.getByText(/This delivery can’t be retried/).waitFor();
+  await detail.getByRole("button", { name: "Back to messages" }).click();
+  const batch = page.getByRole("group", { name: "Batch retry" });
+  assert.equal(await batch.getByRole("status").innerText(), "1 failed delivery selected");
+});
+
 test("an older zero-failure summary cannot clear a later selection", { timeout: 25_000 }, async (t) => {
   const { f, page, detail } = await composerFixture(t);
   const result = await fetch(new URL("/api/messages", f.base), {

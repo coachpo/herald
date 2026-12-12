@@ -97,6 +97,7 @@ export function useSession() {
         if (signal?.aborted || !isCurrent()) return;
         applyTargets(sequence, targetResult.targets);
         setSettings(settingsResult);
+        return targetResult.targets;
       } catch (failure) {
         if (signal?.aborted || !isCurrent()) return;
         report(failure);
