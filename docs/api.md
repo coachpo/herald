@@ -1,7 +1,7 @@
 # Herald HTTP API
 
 > **读取时机**：修改路由、HTTP 模型、生成规范或仪表盘客户端之前
-> **适用路径**：`worker/src/api.ts`、`worker/src/models.ts`、`worker/src/openapi.ts`、`scripts/sync_openapi.mjs`、`frontend/src/lib/**`
+> **适用路径**：`worker/src/api.ts`、`worker/src/models.ts`、`worker/src/store.ts`、`worker/src/routing.ts`、`worker/src/message-history.ts`、`worker/src/openapi.ts`、`scripts/sync_openapi.mjs`、`frontend/src/lib/**`
 
 Use the [generated OpenAPI](openapi.yaml) for methods, paths, request fields and response shapes. The [Worker routes](../worker/src/api.ts) and [input models](../worker/src/models.ts) generate it. Keep the [dashboard DTOs](../frontend/src/lib/types.ts) aligned with the corresponding read or write operation.
 

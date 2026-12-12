@@ -1,7 +1,7 @@
 # Security and privacy
 
 > **读取时机**：修改凭据、目标校验、出站请求、管理会话或消息显示之前
-> **适用路径**：`worker/src/security.ts`、`worker/src/target-config.ts`、`worker/src/providers/**`、`frontend/src/worker/hooks/useSession.ts`、`frontend/src/worker/components/MessageDetail.tsx`
+> **适用路径**：`worker/src/index.ts`、`worker/src/security.ts`、`worker/src/store.ts`、`worker/src/target-config.ts`、`worker/src/providers/**`、`frontend/src/lib/api.ts`、`frontend/src/worker/hooks/useSession.ts`、`frontend/src/worker/components/MessageDetail.tsx`
 
 One owner controls Herald with a high-entropy management bearer token. A distinct ingest token can submit messages but cannot read or manage the workspace. Herald hashes tokens before constant-time comparison. Bearer authentication does not encrypt transport: use HTTPS outside local loopback.
 
