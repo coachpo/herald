@@ -78,14 +78,14 @@ async function fixture(t, { alternateKey = false } = {}) {
     assert.equal(url.origin, 'https://provider.example');
     assert.ok(['/ntfy', '/other', '/other/message'].includes(url.pathname));
     assert.equal(request.method, 'POST');
-    const { message } = await request.json();
+    const { message, topic } = await request.json();
     providerCalls.push(message);
     let status = providerStatus;
     const gate = armed[0];
     if (gate) {
       if (--gate.remaining === 0) {
         armed.shift();
-        gate.entered.resolve();
+        gate.entered.resolve({ path: url.pathname, topic, hasToken: request.headers.has('authorization') });
       }
       status = await gate.released.promise;
       gates.delete(gate);
@@ -295,6 +295,54 @@ test('a late successful provider result cannot complete an expired or replaced l
   assert.equal(final.available_at, f.now + 10);
   t.diagnostic(JSON.stringify({ atExpiryKeptLease: true, replacementAttempts: replacement.attempts,
     afterOldSuccess: 'sending', newCompletion: final.status, error: final.last_error }));
+});
+
+test('a later claim uses the edited connection but never reroutes an accepted job', { timeout }, async (t) => {
+  const f = await fixture(t);
+  const original = await target(f);
+  const id = await submit(f, 'accepted before edit');
+  const first = f.holdNext();
+  const scan = f.scheduled();
+  assert.deepEqual(await first.entered, { path: '/ntfy', topic: 'alerts', hasToken: false });
+  const fallback = await target(f, 'other');
+  try {
+    const edit = await f.request('PUT', `/api/targets/${original}`, {
+      revision: 0, name: 'renamed', kind: 'ntfy', enabled: false,
+      config: { server_base_url: 'https://provider.example/other', topic: 'corrected', access_token: randomBytes(16).toString('hex') },
+    });
+    assert.equal(edit.status, 200);
+    assert.equal(edit.payload.enabled, false);
+    assert.equal((await f.request('PUT', '/api/routing', {
+      revision: 0,
+      rules: [{ id: 'later', all: [{ field: 'priority', op: 'eq', value: 3 }], target_ids: [fallback] }],
+    })).status, 200);
+    assert.deepEqual(await f.request('POST', '/api/messages', { body: 'new explicit', target_ids: [original] }), {
+      status: 400, payload: { detail: 'target_unavailable' },
+    });
+  } finally {
+    first.release(503);
+  }
+  assert.equal((await scan).outcome, 'ok');
+  const [delayed] = await f.rows();
+  assert.equal(delayed.status, 'retry');
+  f.now = delayed.available_at;
+  const next = f.holdNext();
+  const recovery = f.scheduled();
+  assert.deepEqual(await next.entered, { path: '/other', topic: 'corrected', hasToken: true });
+  next.release();
+  assert.equal((await recovery).outcome, 'ok');
+  const detail = await f.request('GET', `/api/messages/${id}`);
+  assert.equal(detail.status, 200);
+  assert.deepEqual(detail.payload.routing_decision, { mode: 'defaults', rules_revision: 0, matched_rule_ids: [] });
+  assert.deepEqual(detail.payload.deliveries.map(({ id, target_id, target_name, status, attempts, last_error }) =>
+    ({ id, target_id, target_name, status, attempts, last_error })), [
+    { id: delayed.id, target_id: original, target_name: 'ntfy', status: 'sent', attempts: 2, last_error: null },
+  ]);
+  const fresh = await submit(f, 'accepted after edit');
+  const routed = await f.request('GET', `/api/messages/${fresh}`);
+  assert.deepEqual(routed.payload.routing_decision, { mode: 'rules', rules_revision: 1, matched_rule_ids: ['later'] });
+  assert.deepEqual(routed.payload.deliveries.map(({ target_id }) => target_id), [fallback]);
+  assert.deepEqual(f.providerCalls, ['accepted before edit', 'accepted before edit']);
 });
 
 test('attempt budgets, backoff and failed-only manual retry retain cumulative attempts', { timeout }, async (t) => {
@@ -545,6 +593,12 @@ test('manual cleanup removes only fully successful messages older than retention
   assert.equal(await f.db.prepare('SELECT COUNT(*) AS total FROM messages').first('total'), 4);
   assert.equal(await f.db.prepare('SELECT COUNT(*) AS total FROM routing_decisions').first('total'), 4);
   assert.equal((await f.request('POST', '/api/cleanup')).payload.deleted, 0);
+  const replacement = await submit(f, 'all-old', [first, other]);
+  assert.notEqual(replacement, old, 'cleanup ends idempotency protection only for removed receipts');
+  assert.equal((await f.rows()).filter((row) => row.message_id === replacement && row.status === 'pending').length, 2);
+  assert.deepEqual(await f.request('POST', '/api/ingest', {
+    body: 'mixed-failure', idempotency_key: 'mixed-failure', target_ids: [first, other],
+  }), { status: 200, payload: { message_id: failed, duplicate: true } });
   t.diagnostic(JSON.stringify({ cleanup, retained, retainedRoutingDecisions: 4 }));
 });
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { api, ApiError, errorText } from "../../lib/api";
 import { usePolling } from "../../hooks/usePolling";
 import type { Message, MessagePage } from "../../lib/types";
@@ -12,12 +12,17 @@ type Read<T> = {
   refreshing?: boolean;
 };
 
-function useRead<T>(token: string, path: string | null, report: Report, refresh: number) {
+function useRead<T>(token: string, path: string | null, report: Report, refresh: number, onRead?: (value: T) => void) {
   const [read, setRead] = useState<Read<T>>();
   const current = read?.path === path ? read : undefined;
   const request = useRef<AbortController | null>(null);
+  const observer = useRef(onRead);
+  useLayoutEffect(() => { observer.current = onRead; }, [onRead]);
   const load = useCallback(async (background = false) => {
     if (!path || (background && request.current)) return;
+    // Reconcile against the selection when the request starts, not against
+    // selections made after the server took its snapshot.
+    const reconcile = observer.current;
     request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
@@ -34,7 +39,10 @@ function useRead<T>(token: string, path: string | null, report: Report, refresh:
         signal: controller.signal,
         priority: background ? "low" : "auto",
       });
-      if (!controller.signal.aborted) setRead({ path, value, updatedAt: new Date() });
+      if (!controller.signal.aborted) {
+        setRead({ path, value, updatedAt: new Date() });
+        reconcile?.(value);
+      }
     } catch (failure) {
       if (controller.signal.aborted) return;
       const missing = failure instanceof ApiError && failure.status === 404;
@@ -64,6 +72,8 @@ function useRead<T>(token: string, path: string | null, report: Report, refresh:
     error: current?.error,
     loading: !!path && !current?.value && !current?.error,
     refreshing: current?.refreshing ?? false,
+    updateValue: (change: (value: T) => T) => setRead((previous) =>
+      previous?.value === undefined ? previous : { ...previous, value: change(previous.value) }),
     load,
   };
 }
@@ -78,6 +88,8 @@ function useBackgroundRefresh(load: (background: boolean) => Promise<void>, acti
 
 export type RetrySelection = {
   readonly id: string;
+  readonly attempts: number;
+  readonly targetId: string;
   readonly messageId: string;
   readonly messageTitle: string;
   readonly targetName: string;
@@ -111,7 +123,15 @@ export function useMessages(
   const query = new URLSearchParams({ limit: "50" });
   if (onlyFailed) query.set("delivery_status", "failed");
   if (before) query.set("before", before);
-  const read = useRead<MessagePage>(token, `/messages?${query}`, report, refresh);
+  const read = useRead<MessagePage>(token, `/messages?${query}`, report, refresh, (page) => {
+    if (!view.retrySelection.length) return;
+    // Absence from a live or filtered page proves nothing about other receipts.
+    const cleared = new Set(page.messages.filter((row) => row.delivery_counts.failed === 0).map((row) => row.id));
+    const obsolete = new Set(view.retrySelection.filter((entry) => cleared.has(entry.messageId)));
+    if (obsolete.size) setView((previous) => ({
+      ...previous, retrySelection: previous.retrySelection.filter((entry) => !obsolete.has(entry)),
+    }));
+  });
   const page = read.value ?? emptyPage;
   useBackgroundRefresh(read.load, true);
 
@@ -137,5 +157,24 @@ export function useMessageDetail(token: string, id: string | null, report: Repor
   const hasActiveDelivery = read.value?.deliveries.some(({ status }) =>
     status === "pending" || status === "sending" || status === "retry");
   useBackgroundRefresh(read.load, hasActiveDelivery === true);
-  return read;
+  // A confirmed retry supersedes the last failed state, even if the next
+  // detail read fails. Keep polling until the new cycle actually finishes.
+  const markQueued = (queued: readonly Pick<RetrySelection, "id" | "attempts">[]) => {
+    // The confirmation may arrive after a later attempt has already failed.
+    const attempts = new Map(queued.map((delivery) => [delivery.id, delivery.attempts]));
+    read.updateValue((message) => ({
+      ...message,
+      deliveries: message.deliveries.map((delivery) =>
+        delivery.status === "failed" && delivery.target_id !== null &&
+        attempts.get(delivery.id) === delivery.attempts
+          ? { ...delivery, status: "pending", cycle_attempts: 0, completed_at: null }
+          : delivery),
+    }));
+  };
+  const markTargetDeleted = (targetId: string) => read.updateValue((message) => ({
+    ...message,
+    deliveries: message.deliveries.map((delivery) =>
+      delivery.target_id === targetId ? { ...delivery, target_id: null } : delivery),
+  }));
+  return { ...read, markQueued, markTargetDeleted };
 }

@@ -4299,11 +4299,61 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "revision",
+            "description": "Delete only if the target still has this revision. Omit to skip the revision check.",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991,
+              "description": "Nonnegative revision of the reviewed target."
+            }
           }
         ],
         "responses": {
           "204": {
             "description": "Target deleted"
+          },
+          "400": {
+            "description": "Invalid or repeated target revision",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "detail": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "field": {
+                            "type": "string"
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "field",
+                          "code"
+                        ],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": [
+                    "detail"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
           },
           "401": {
             "description": "Bearer token is missing or invalid for this operation",
@@ -4382,7 +4432,7 @@
             }
           },
           "409": {
-            "description": "Target is referenced by a rule or has a pending, sending, or retrying delivery",
+            "description": "Target revision has changed, a rule references it, or it has a pending, sending, or retrying delivery",
             "content": {
               "application/json": {
                 "schema": {

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
-import { api, ApiError, errorText } from "../../lib/api";
-import type { DeliveryRetryBatch, RetrySkipReason } from "../../lib/types";
+import { api, errorText, writeRejected } from "../../lib/api";
+import type { Delivery, DeliveryRetryBatch, Message, RetrySkipReason } from "../../lib/types";
 import type { HistoryView, RetrySelection } from "./useMessages";
 
 type RetryAction = { kind: "single"; id: string } | { kind: "batch" };
@@ -16,17 +16,29 @@ export const retrySkipText: Record<RetrySkipReason, string> = {
   target_unavailable: "This target no longer exists. This delivery can’t be retried.",
 };
 
+function isSkipReason(value: unknown): value is RetrySkipReason {
+  return value === "delivery_not_found" || value === "target_unavailable" || value === "only_failed_deliveries_can_retry";
+}
+
+function confirmsSelection(batch: DeliveryRetryBatch, selection: readonly RetrySelection[]) {
+  return Array.isArray(batch?.results) && batch.results.length === selection.length &&
+    batch.results.every((result, index) => result?.delivery_id === selection[index].id &&
+      (result.status === "requeued" || (result.status === "skipped" && isSkipReason(result.reason))));
+}
+
 interface DeliveryRetryOptions {
   readonly token: string;
+  readonly message?: Message;
   readonly selection: readonly RetrySelection[];
   readonly setView: Dispatch<SetStateAction<HistoryView>>;
   readonly report: (error: unknown) => void;
   readonly beforeAttempt: () => void;
-  readonly refresh: (requeued: boolean) => void;
+  readonly onMissing: (targetId: string) => void;
+  readonly refresh: (requeued: readonly Pick<Delivery, "id" | "attempts">[]) => void;
 }
 
 export function useDeliveryRetry({
-  token, selection, setView, report, beforeAttempt, refresh,
+  token, message, selection, setView, report, beforeAttempt, onMissing, refresh,
 }: DeliveryRetryOptions) {
   const [action, setAction] = useState<RetryAction | null>(null);
   const [notice, setNotice] = useState<RetryNotice | null>(null);
@@ -34,6 +46,19 @@ export function useDeliveryRetry({
   const request = useRef<AbortController | null>(null);
   const outcome = useRef<HTMLDivElement>(null);
   useEffect(() => () => request.current?.abort(), []);
+
+  // Only reconcile the receipt we actually read. Other pages can still have
+  // eligible selections, even if a batch confirmation was lost.
+  useEffect(() => {
+    if (!message || action || !selection.length) return;
+    const eligible = new Set(message.deliveries
+      .filter(({ status, target_id }) => status === "failed" && target_id !== null)
+      .map(({ id }) => id));
+    const keep = (entry: RetrySelection) => entry.messageId !== message.id || eligible.has(entry.id);
+    if (!selection.every(keep)) {
+      setView((previous) => ({ ...previous, retrySelection: previous.retrySelection.filter(keep) }));
+    }
+  }, [message, selection, action, setView]);
 
   const clearSelection = () => {
     if (!request.current) setView((previous) => ({ ...previous, retrySelection: [] }));
@@ -62,17 +87,21 @@ export function useDeliveryRetry({
     setNotice(null);
     try {
       if (attempt.kind === "batch") {
-        const byId = new Map(selection.map((entry) => [entry.id, entry]));
-        const { results } = await api<DeliveryRetryBatch>(token, "/deliveries/retry", {
+        const batch = await api<DeliveryRetryBatch>(token, "/deliveries/retry", {
           method: "POST",
           body: JSON.stringify({ delivery_ids: selection.map(({ id }) => id) }),
           signal: controller.signal,
         });
         if (controller.signal.aborted) return;
-        const skipped = results.flatMap((result) => result.status === "skipped"
-          ? [{ ...byId.get(result.delivery_id)!, reason: result.reason }]
+        if (!confirmsSelection(batch, selection)) throw new Error("Invalid retry results");
+        const skipped = batch.results.flatMap((result, index) => result.status === "skipped"
+          ? [{ ...selection[index], reason: result.reason }]
           : []);
-        const requeued = results.length - skipped.length;
+        const queued = selection.filter((_, index) => batch.results[index].status === "requeued");
+        const requeued = queued.length;
+        for (const entry of skipped) {
+          if (entry.reason === "target_unavailable") onMissing(entry.targetId);
+        }
         setView((previous) => ({ ...previous, retrySelection: [] }));
         setNotice({
           text: requeued
@@ -80,31 +109,43 @@ export function useDeliveryRetry({
             : "No failed deliveries were queued.",
           skipped,
         });
-        refresh(requeued > 0);
+        refresh(queued);
         requestAnimationFrame(() => outcome.current?.focus());
         return;
       }
       const { id } = attempt;
-      await api(token, `/deliveries/${encodeURIComponent(id)}/retry`, {
+      const delivery = await api<Delivery>(token, `/deliveries/${encodeURIComponent(id)}/retry`, {
         method: "POST",
         signal: controller.signal,
       });
       if (controller.signal.aborted) return;
+      if (delivery?.id !== id || delivery.status !== "pending" || !Number.isSafeInteger(delivery.attempts)) {
+        throw new Error("Invalid retry result");
+      }
       deselect(id);
       setNotice({ text: "Failed delivery queued for another attempt. This is not yet a successful delivery.", skipped: [] });
-      refresh(true);
+      refresh([delivery]);
       // The button disappears after refresh; move focus to the delivery now.
       document.getElementById(`delivery-${id}`)?.focus();
     } catch (failure) {
       if (controller.signal.aborted) return;
-      if (attempt.kind === "single") {
-        const reason = failure instanceof ApiError ? failure.message : undefined;
-        const skipped = reason === "delivery_not_found" || reason === "target_unavailable" ||
-          reason === "only_failed_deliveries_can_retry";
+      if (!writeRejected(failure)) {
+        // A missing confirmation isn't proof of rollback. Read the queue again,
+        // but don't repeat the write or assume all selections were requeued.
+        setError("Couldn’t confirm the retry. Check the latest delivery results before trying again.");
+        refresh([]);
+        requestAnimationFrame(() => outcome.current?.focus());
+      } else if (attempt.kind === "single") {
+        const reason = failure.message;
+        const skipped = isSkipReason(reason);
         setError(`Couldn’t retry the delivery. ${skipped ? retrySkipText[reason] : errorText(failure)}`);
         if (skipped) {
+          if (failure.status === 409 && reason === "target_unavailable") {
+            const target = message?.deliveries.find(({ id }) => id === attempt.id)?.target_id;
+            if (target) onMissing(target);
+          }
           deselect(attempt.id);
-          refresh(false);
+          refresh([]);
         }
         requestAnimationFrame(() =>
           document.getElementById(`${skipped ? "delivery" : "retry"}-${attempt.id}`)?.focus());

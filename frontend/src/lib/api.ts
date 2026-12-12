@@ -12,6 +12,18 @@ export class ApiError extends Error {
   }
 }
 
+/** Only a definite rejection rules out a commit. A timeout, server error or
+ * unreadable confirmation can arrive after the write succeeded. */
+export function writeRejected(error: unknown): error is ApiError {
+  if (!(error instanceof ApiError)) return false;
+  if (error.status === 503) {
+    // Missing bindings fail before storage. A D1 storage_unavailable response
+    // at the same status, on the other hand, can follow a committed batch.
+    return error.message === "auth_not_configured" || error.message === "service_not_configured";
+  }
+  return error.status >= 400 && error.status < 500 && error.status !== 408;
+}
+
 function validationIssues(value: unknown): ValidationIssue[] {
   if (!Array.isArray(value)) return [];
   return value.flatMap((issue: unknown) =>

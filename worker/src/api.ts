@@ -180,6 +180,7 @@ const ingestPath = "/api/ingest";
 const messages = "/api/messages";
 const targets = "/api/targets";
 const oneTarget = `${targets}/{target_id}`;
+const deleteRevision = targetViewSchema.shape.revision.describe("Nonnegative revision of the reviewed target.");
 const privateRead = { headers: { "Cache-Control": "no-store" } };
 const settings = {
   ingest_path: ingestPath,
@@ -323,7 +324,7 @@ const routes: Route[] = [
     method: "GET", path: "/api/routing", scope: "admin", summary: "Read the current routing revision",
     responses: { 200: { description: "Current routing configuration", schema: routingSchema } },
     async handle(_request, { store }) {
-      return Response.json(await store.getRouting());
+      return Response.json(await store.getRouting(), privateRead);
     },
   },
   bodyRoute(routingSchema, {
@@ -344,7 +345,7 @@ const routes: Route[] = [
       200: { description: "Redacted targets", schema: z.object({ targets: z.array(targetViewSchema) }) },
     },
     async handle(_request, { store }) {
-      return Response.json({ targets: await store.listTargets() });
+      return Response.json({ targets: await store.listTargets() }, privateRead);
     },
   },
   bodyRoute(targetSchema, {
@@ -382,13 +383,24 @@ const routes: Route[] = [
   }),
   {
     method: "DELETE", path: oneTarget, scope: "admin", summary: "Delete an unreferenced target",
+    queryParameters: [{
+      name: "revision",
+      description: "Delete only if the target still has this revision. Omit to skip the revision check.",
+      schema: deleteRevision,
+    }],
     responses: {
       204: { description: "Target deleted" },
+      400: errorResult("Invalid or repeated target revision"),
       404: errorResult("Target not found"),
-      409: errorResult("Target is referenced by a rule or has a pending, sending, or retrying delivery"),
+      409: errorResult("Target revision has changed, a rule references it, or it has a pending, sending, or retrying delivery"),
     },
-    async handle(_request, { store }, targetId) {
-      await store.deleteTarget(targetId);
+    async handle(request, { store }, targetId) {
+      const values = new URL(request.url).searchParams.getAll("revision");
+      const revision = values.length === 0 ? undefined : Number(values[0]);
+      if (values.length > 1 || (revision !== undefined && (!/^\d+$/.test(values[0]) || !deleteRevision.safeParse(revision).success))) {
+        throw new ApiError("invalid_target_revision", 400);
+      }
+      await store.deleteTarget(targetId, revision);
       return new Response(null, { status: 204 });
     },
   },

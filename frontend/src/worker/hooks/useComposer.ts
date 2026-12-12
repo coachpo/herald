@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState, type Dispatch, type FormEvent, type SetStateAction } from "react";
-import { api, ApiError, errorText } from "../../lib/api";
+import { api, errorText, writeRejected } from "../../lib/api";
 import { canSelectTarget } from "../lib/targetAvailability";
 import type { Target } from "../../lib/types";
 
 type Draft = { title: string; body: string; priority: number; target_ids: string[] | null };
-type Submission = { draft: Draft; key: string; unconfirmed: boolean };
+type Submission = { draft: Draft; key: string };
 
 /** The draft outlives the form, so leaving the view keeps text and an unconfirmed receipt key. */
 export type ComposerState = {
@@ -27,8 +27,6 @@ export const emptyComposer: ComposerState = {
   error: "",
 };
 
-const unconfirmedText = "Storage wasn’t confirmed. Submit this draft unchanged to retry without queuing a duplicate.";
-
 function sameDraft(a: Draft, b: Draft): boolean {
   return a.title === b.title && a.body === b.body && a.priority === b.priority &&
     a.target_ids?.length === b.target_ids?.length &&
@@ -48,7 +46,7 @@ export function useComposer(
   const request = useRef<AbortController | null>(null);
   useEffect(() => () => request.current?.abort(), []);
 
-  const update = (change: Partial<ComposerState>) => setState((current) => ({ ...current, ...change }));
+  const update = (change: Partial<ComposerState>) => setState((current) => ({ ...current, error: "", ...change }));
   const available = targets.filter(canSelectTarget);
   const unavailableIds = selected.filter((id) =>
     !available.some((target) => target.id === id),
@@ -56,7 +54,11 @@ export function useComposer(
   const explicitReady = selected.length > 0 && unavailableIds.length === 0;
   const draft = { title, body, priority, target_ids: explicit ? [...selected].sort() : null };
   const previous = submission && sameDraft(draft, submission.draft) ? submission : null;
-  const recovering = previous?.unconfirmed ?? false;
+  const recovering = previous !== null;
+  const restore = submission && !recovering && !busy ? () => {
+    const { title, body, priority, target_ids } = submission.draft;
+    update({ title, body, priority, explicit: target_ids !== null, selected: target_ids ?? [] });
+  } : null;
   // The server checks the original receipt before it checks whether the targets are still available.
   const canSubmit = !!body.trim() && (!explicit || explicitReady || recovering);
   const submit = async (event: FormEvent) => {
@@ -66,7 +68,9 @@ export function useComposer(
     const controller = new AbortController();
     request.current = controller;
     setBusy(true);
-    update({ error: "" });
+    // Keep the key with the exact request before dispatch. Leaving this view
+    // can abort the response even when the Worker has already committed.
+    update({ submission: { draft, key } });
     let messageId: string;
     try {
       const response = await api<unknown>(
@@ -86,16 +90,11 @@ export function useComposer(
       }
       messageId = response.message_id;
     } catch (failure) {
-      if (controller.signal.aborted) {
-        // Leaving the form cancels the request, but it may already have committed.
-        update({ submission: { draft, key, unconfirmed: true }, error: unconfirmedText });
-        return;
-      }
-      const unconfirmed = !(failure instanceof ApiError) || failure.status === 408 || failure.status >= 500;
-      const submission = { draft, key, unconfirmed: unconfirmed || recovering };
-      if (unconfirmed) {
-        update({ submission, error: unconfirmedText });
-      } else if (failure.status === 400 && failure.message === "target_unavailable") {
+      if (controller.signal.aborted) return;
+      if (!writeRejected(failure)) return;
+      // A definite rejection of an edit says nothing about the earlier
+      // submission. Keep that key recoverable instead of replacing it.
+      if (failure.status === 400 && failure.message === "target_unavailable") {
         update({
           submission,
           error: "At least one selected target is unavailable. Nothing was stored or queued. Check your targets and routing rules.",
@@ -129,13 +128,14 @@ export function useComposer(
     setExplicit: (value: boolean) => update({ explicit: value }),
     selected,
     setSelected: (next: (current: readonly string[]) => readonly string[]) =>
-      setState((current) => ({ ...current, selected: next(current.selected) })),
+      setState((current) => ({ ...current, error: "", selected: next(current.selected) })),
     busy,
     error,
     available,
     unavailableIds,
     explicitReady,
     recovering,
+    restore,
     canSubmit,
     submit,
   };

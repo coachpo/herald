@@ -41,7 +41,7 @@ curl --fail-with-body -X POST http://127.0.0.1:5173/api/ingest \
 
 ## 文档
 
-- [Worker](worker/README.md) · [仪表盘](frontend/README.md)
+- [Worker](worker/README.md) · [仪表盘与故障恢复](frontend/README.md#recovery)
 - [架构与专题索引](ARCHITECTURE.md) · [API](docs/api.md) · [生成的 OpenAPI](docs/openapi.yaml)
 - [运维](docs/operations.md) · [安全](docs/security.md)
 - [贡献与验证](CONTRIBUTING.md) · [版本记录](CHANGELOG.md) · [决策](docs/adr/)

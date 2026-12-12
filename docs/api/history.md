@@ -1,6 +1,6 @@
 # History and recorded decisions
 
-Lists contain previews and counts. Use the detail read for complete content, the saved routing decision and per-target attempts. An unknown ID gives `404 message_not_found`. Successful session, settings, history and detail reads use `Cache-Control: no-store`.
+Lists contain counts and the first 200 Unicode code points of each title and body. Embedded NULs count as characters and do not end a preview. Use the detail read for complete content, the saved routing decision and per-target attempts. An unknown ID gives `404 message_not_found`.
 
 Results sort by descending receipt time with ID as the tie-breaker. Pass the opaque next cursor unchanged with the same filter. A null cursor ends the result. Invalid bounds and cursors have separate errors, `invalid_page_size` and `invalid_cursor`.
 

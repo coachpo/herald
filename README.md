@@ -41,7 +41,7 @@ The local server does not run the Cron schedule, so queued deliveries wait until
 
 ## Docs
 
-- [Worker](worker/README.md) · [Dashboard](frontend/README.md)
+- [Worker](worker/README.md) · [Dashboard and recovery](frontend/README.md#recovery)
 - [Architecture and topic index](ARCHITECTURE.md) · [API](docs/api.md) · [Generated OpenAPI](docs/openapi.yaml)
 - [Operations](docs/operations.md) · [Security](docs/security.md)
 - [Contributing](CONTRIBUTING.md) · [Changes](CHANGELOG.md) · [Decisions](docs/adr/)

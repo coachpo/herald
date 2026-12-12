@@ -185,6 +185,17 @@ const requestOf = (page, method, path, match = () => true) =>
     match(new URL(response.url())),
   );
 const login = (page) => page.getByRole("heading", { name: "Open your inbox" });
+const screenshotDirectory = process.env.HERALD_BROWSER_SCREENSHOTS;
+
+async function checkLayout(page, name) {
+  await page.evaluate(() => document.fonts.ready);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth &&
+    [...document.querySelectorAll("dialog[open]")].every((dialog) => dialog.scrollWidth <= dialog.clientWidth)),
+  `${name} must fit without horizontal scrolling`);
+  if (screenshotDirectory) {
+    await page.screenshot({ path: join(screenshotDirectory, `herald-${name}-${page.viewportSize().width}.png`), animations: "disabled" });
+  }
+}
 
 test("the built dashboard manages real D1 and scheduled delivery at one origin", { timeout: 55_000 }, async (t) => {
   const f = await fixture(t);
@@ -215,6 +226,18 @@ test("the built dashboard manages real D1 and scheduled delivery at one origin",
   assert.equal(homepage.status(), 200);
   await login(page).waitFor();
   assert.ok(assets.has("script") && assets.has("stylesheet"));
+  const appearance = page.getByLabel("Appearance");
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.locator('html[data-theme="dark"]').waitFor();
+  await appearance.selectOption("light");
+  await page.reload();
+  await login(page).waitFor();
+  assert.equal(await appearance.inputValue(), "light");
+  assert.equal(await page.locator("html").getAttribute("data-theme"), "light");
+  await appearance.selectOption("system");
+  await page.locator('html[data-theme="dark"]').waitFor();
+  await page.emulateMedia({ colorScheme: "light" });
+  await page.locator('html[data-theme="light"]').waitFor();
   const unknown = await context.newPage();
   for (const path of ["/api", "/api/does-not-exist"]) {
     const response = await unknown.goto(new URL(path, f.base).href);
@@ -438,7 +461,6 @@ test("the built dashboard manages real D1 and scheduled delivery at one origin",
   assert.ok(requestedPaths.has(`/api/messages/${receipt.message_id}`));
   assert.equal(requestedPaths.has("/must-not-render"), false);
   await detail.getByText(ruleId, { exact: true }).waitFor();
-  const screenshotDirectory = process.env.HERALD_BROWSER_SCREENSHOTS;
   if (screenshotDirectory) {
     await page.screenshot({ path: join(screenshotDirectory, "herald-1440.png"), animations: "disabled" });
     const mobile = await context.newPage();
@@ -786,6 +808,12 @@ test("selected failed deliveries can be requeued across receipts without sending
   for (const [index, body] of bodies.slice(0, 2).entries()) {
     await history.getByRole("button", { name: new RegExp(body) }).click();
     await detail.locator(".message-body").filter({ hasText: body }).waitFor();
+    if (targetIds[index].length > 1) {
+      for (const targetId of targetIds[index]) {
+        assert.ok(await detail.getByText(targetId, { exact: true }).isVisible(),
+          "the stored target IDs distinguish same-named deliveries even when the target list is stale");
+      }
+    }
     for (const id of selectedByReceipt[index]) {
       await select.and(page.locator(`[aria-describedby="delivery-${id}"]`)).check();
     }
@@ -797,6 +825,7 @@ test("selected failed deliveries can be requeued across receipts without sending
   await detail.getByText(/The message is too large for this provider/).waitFor();
   assert.equal(await select.count(), 0);
   assert.equal(await detail.getByRole("button", { name: "Retry failed delivery" }).count(), 0);
+  assert.equal(await detail.getByRole("button", { name: "Edit target" }).count(), 0);
 
   // Another session requeues the same receipt's two same-named targets first.
   for (const id of skippedIds) {
@@ -836,6 +865,558 @@ test("selected failed deliveries can be requeued across receipts without sending
   await history.getByRole("button", { name: /Second batch receipt/ }).waitFor({ state: "hidden" });
   assert.ok(await history.getByRole("button", { name: /Retired target receipt/ }).isVisible());
   assert.deepEqual(f.providerCalls, []);
+});
+
+test("names that render alike remain distinguishable in choices and recorded deliveries", { timeout: 25_000 }, async (t) => {
+  const { f, target, page, openComposer, body, store, detail } = await composerFixture(t);
+  const created = await fetch(new URL("/api/targets", f.base), {
+    method: "POST", headers: { authorization: `Bearer ${f.admin}`, "content-type": "application/json" },
+    body: JSON.stringify({ name: "Fixture  inbox ", kind: target.kind, is_default: true,
+      config: { ...target.config, topic: "other-topic" } }),
+  });
+  assert.equal(created.status, 201);
+  const twin = await created.json();
+  const loaded = requestOf(page, "GET", "/api/targets");
+  await openComposer.click();
+  await loaded;
+  await body.fill("Choose both");
+  await page.getByRole("radio", { name: "Choose specific targets" }).check();
+  const choices = page.getByRole("checkbox", { name: /Fixture inbox/ });
+  await choices.nth(1).waitFor();
+  assert.equal(await page.getByRole("checkbox", { name: /other-topic/ }).count(), 1);
+  await page.getByRole("checkbox", { name: /other-topic/ }).check();
+  await page.getByRole("checkbox", { name: /browser-tests/ }).check();
+  const accepted = requestOf(page, "POST", "/api/messages");
+  await store.click();
+  assert.deepEqual((await accepted).request().postDataJSON().target_ids, [target.id, twin.id].sort());
+  for (const id of [target.id, twin.id]) await detail.getByText(id, { exact: true }).waitFor();
+});
+
+test("identical public destinations with spaced paths keep their distinguishing IDs", { timeout: 25_000 }, async (t) => {
+  const { f, target, page, openComposer } = await composerFixture(t);
+  const ids = [];
+  for (let i = 0; i < 2; i++) {
+    const response = await fetch(new URL("/api/targets", f.base), {
+      method: "POST", headers: { authorization: `Bearer ${f.admin}`, "content-type": "application/json" },
+      body: JSON.stringify({ name: "Team", kind: "ntfy", config: {
+        ...target.config, server_base_url: `https://${providerHost}/team  alerts`, access_token: randomBytes(16).toString("hex"),
+      } }),
+    });
+    assert.equal(response.status, 201);
+    ids.push((await response.json()).id);
+  }
+  await openComposer.click();
+  await page.getByRole("radio", { name: "Choose specific targets" }).check();
+  const choices = page.getByRole("checkbox", { name: /Team/ });
+  await choices.nth(1).waitFor();
+  for (const id of ids) assert.equal(await page.getByRole("checkbox", { name: new RegExp(id) }).count(), 1);
+});
+
+test("same-named destinations stay distinct through selection, repair and scheduled retry", { timeout: 30_000 }, async (t) => {
+  const { f, target, page, navigation, detail, openComposer, body, store, storedReceipts } = await composerFixture(t);
+  const headers = { authorization: `Bearer ${f.admin}`, "content-type": "application/json" };
+  const twinInput = {
+    name: target.name, kind: target.kind, is_default: true, config: { ...target.config, topic: "other-team" },
+  };
+  const created = await fetch(new URL("/api/targets", f.base), { method: "POST", headers, body: JSON.stringify(twinInput) });
+  assert.equal(created.status, 201);
+  const twin = await created.json();
+  await navigation.getByRole("button", { name: "Targets", exact: true }).click();
+  await page.getByText("other-team", { exact: true }).waitFor();
+  await page.getByRole("button", { name: /Delete Fixture inbox.*other-team/ }).click();
+  const confirmation = page.getByRole("dialog", { name: "Delete delivery target?" });
+  await confirmation.getByText(/other-team/).waitFor();
+  await confirmation.getByRole("button", { name: "Cancel" }).click();
+  await page.getByRole("button", { name: "Add rule", exact: true }).click();
+  const rule = page.getByRole("region", { name: "Rule 1", exact: true });
+  const original = rule.getByRole("checkbox", { name: /Fixture inbox.*browser-tests/ });
+  assert.equal(await original.count(), 1, "same-named rule choices must identify their destinations");
+  await original.check();
+  await checkLayout(page, "rule-choices");
+  const saved = requestOf(page, "PUT", "/api/routing");
+  await page.getByRole("button", { name: "Save all rules" }).click();
+  assert.deepEqual((await (await saved).json()).rules[0].target_ids, [target.id]);
+
+  await openComposer.click();
+  await body.fill("Repair the chosen destination");
+  await page.getByLabel("Priority", { exact: true }).selectOption("5");
+  await page.getByRole("radio", { name: "Choose specific targets" }).check();
+  await page.getByRole("checkbox", { name: /Fixture inbox.*other-team/ }).check();
+  await checkLayout(page, "send-choices");
+  const sent = requestOf(page, "POST", "/api/messages");
+  await store.click();
+  const receipt = await sent;
+  assert.equal(receipt.status(), 201);
+  assert.deepEqual(receipt.request().postDataJSON().target_ids, [twin.id]);
+  const { message_id } = await receipt.json();
+  await detail.getByText("Selection: Explicit targets").waitFor();
+  for (let i = 0; i < 5; i++) {
+    await f.scheduled();
+    f.advance(60);
+  }
+  assert.deepEqual(f.providerCalls.map(({ topic }) => topic), Array(5).fill("other-team"));
+  await detail.getByRole("button", { name: "Back to messages" }).click();
+  await page.getByRole("button", { name: "Failed deliveries", exact: true }).click();
+  await page.getByRole("button", { name: /Repair the chosen destination/ }).click();
+  const selection = detail.getByRole("checkbox", { name: "Select for batch retry" });
+  await selection.check();
+  await checkLayout(page, "repair");
+  const path = `/api/targets/${twin.id}`;
+  const rename = await fetch(new URL(path, f.base), {
+    method: "PUT", headers, body: JSON.stringify({ ...twinInput, name: "Renamed elsewhere", revision: twin.revision }),
+  });
+  assert.equal(rename.status, 200);
+  const edit = detail.getByRole("button", { name: "Edit target", exact: true });
+  await edit.click();
+  const editor = page.getByRole("dialog", { name: "Edit target" });
+  assert.equal(await editor.getByLabel("Target name").inputValue(), "Renamed elsewhere");
+  assert.equal(await editor.getByLabel("Topic").inputValue(), "other-team");
+  await editor.getByLabel("Topic").fill("corrected-team");
+  await editor.getByText(/next attempt/i).waitFor();
+  await editor.getByRole("checkbox", { name: "Enabled for new messages" }).uncheck();
+  await checkLayout(page, "edit-connection");
+  const update = requestOf(page, "PUT", path);
+  await editor.getByRole("button", { name: "Save target" }).click();
+  assert.equal((await update).status(), 200);
+  await editor.waitFor({ state: "detached" });
+  assert.ok(await selection.isChecked());
+  assert.ok(await detail.getByRole("heading", { name: target.name }).isVisible(), "history retains the original target name");
+  const job = () => f.db.prepare("SELECT id, target_id, status, attempts FROM deliveries WHERE message_id = ?").bind(message_id).first();
+  const failed = await job();
+  assert.equal(failed.target_id, twin.id);
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.attempts, 5);
+  const retry = requestOf(page, "POST", `/api/deliveries/${failed.id}/retry`);
+  await detail.getByRole("button", { name: "Retry failed delivery" }).click();
+  assert.equal((await retry).status(), 200);
+  assert.deepEqual(await job(), { ...failed, status: "pending" });
+  assert.equal(f.providerCalls.length, 5);
+  f.providerStatus = 204;
+  await f.scheduled();
+  assert.deepEqual(await job(), { ...failed, status: "sent", attempts: 6 });
+  assert.equal(f.providerCalls.length, 6);
+  assert.equal(f.providerCalls.at(-1).topic, "corrected-team");
+  assert.deepEqual(await storedReceipts(), [{ id: message_id, body: "Repair the chosen destination", deliveries: 1 }]);
+  await detail.getByText("Sent", { exact: true }).waitFor();
+  assert.equal(await edit.count(), 0);
+  await detail.getByRole("button", { name: "Back to messages" }).click();
+  await page.getByRole("heading", { name: "No failed deliveries" }).waitFor();
+});
+
+test("a copied legacy address can be repaired in place without selecting or enabling it", { timeout: 25_000 }, async (t) => {
+  const { f, target, page, navigation, detail, openComposer, storedReceipts } = await composerFixture(t);
+  const send = () => fetch(new URL("/api/ingest", f.base), {
+    method: "POST",
+    headers: { authorization: `Bearer ${f.ingest}`, "content-type": "application/json" },
+    body: JSON.stringify({ body: "Legacy delivery", target_ids: [target.id] }),
+  });
+  const accepted = await send();
+  assert.equal(accepted.status, 201);
+  const { message_id } = await accepted.json();
+  const old = await f.encrypted({ ...target.config, server_base_url: `https://${providerHost}/%62rowser-tests` });
+  await f.db.prepare("UPDATE targets SET config_encrypted = ?, egress_policy = 0, enabled = 0 WHERE id = ?").bind(old, target.id).run();
+  await f.scheduled();
+  assert.equal(f.providerCalls.length, 0);
+  await navigation.getByRole("button", { name: "Targets", exact: true }).click();
+  await page.getByText("Unsupported target", { exact: true }).waitFor();
+  assert.equal(await page.getByRole("button", { name: "Enable Fixture inbox" }).count(), 0);
+  assert.equal(await page.getByRole("button", { name: "Edit Fixture inbox" }).count(), 1);
+  await page.getByRole("button", { name: "Add rule", exact: true }).click();
+  assert.equal(await page.getByRole("checkbox", { name: /Fixture inbox/ }).count(), 0);
+  await page.getByRole("button", { name: "Remove rule 1" }).click();
+  await openComposer.click();
+  await page.getByRole("radio", { name: "Choose specific targets" }).check();
+  assert.equal(await page.getByRole("checkbox", { name: /Fixture inbox/ }).count(), 0);
+  await navigation.getByRole("button", { name: "Messages", exact: true }).click();
+  await page.getByRole("button", { name: "Failed deliveries", exact: true }).click();
+  await page.getByRole("button", { name: /Legacy delivery/ }).click();
+  await detail.getByText("unsupported_target", { exact: true }).waitFor();
+  await detail.getByRole("button", { name: "Edit target" }).click();
+  const editor = page.getByRole("dialog");
+  await editor.getByLabel("Server URL").fill(target.config.server_base_url);
+  const token = editor.getByLabel("Access token (optional)");
+  assert.equal(await token.evaluate((input) => input.validity.valueMissing), true);
+  await editor.getByRole("checkbox", { name: /without a token/ }).check();
+  const repair = requestOf(page, "PUT", `/api/targets/${target.id}`);
+  await editor.getByRole("button", { name: "Save target" }).click();
+  assert.equal((await repair).status(), 200);
+  assert.equal((await send()).status, 400, "repair does not enable a disabled target");
+  const deliveryId = await f.db.prepare("SELECT id FROM deliveries").first("id");
+  const retried = requestOf(page, "POST", `/api/deliveries/${deliveryId}/retry`);
+  await detail.getByRole("button", { name: "Retry failed delivery" }).click();
+  assert.equal((await retried).status(), 200);
+  assert.equal(f.providerCalls.length, 0);
+  f.providerStatus = 204;
+  await f.scheduled();
+  assert.deepEqual(f.providerCalls.map(({ topic }) => topic), ["browser-tests"]);
+  assert.deepEqual(await f.db.prepare("SELECT target_id, status, attempts FROM deliveries").first(),
+    { target_id: target.id, status: "sent", attempts: 2 });
+  assert.deepEqual(await storedReceipts(), [{ id: message_id, body: "Legacy delivery", deliveries: 1 }]);
+});
+
+test("repairing a hidden Bark address requires a new server and key", { timeout: 25_000 }, async (t) => {
+  const { f, page, navigation } = await composerFixture(t);
+  const key = randomBytes(16).toString("hex");
+  const address = `https://${providerHost}/%${key.charCodeAt(0).toString(16)}${key.slice(1)}`;
+  const old = await f.encrypted({ server_base_url: address, device_key: key });
+  await f.db.prepare(`INSERT INTO targets (id, name, kind, config_encrypted, is_default, enabled)
+    VALUES ('legacy-bark', 'Legacy phone', 'bark', ?, 0, 0)`).bind(old).run();
+  await navigation.getByRole("button", { name: "Targets", exact: true }).click();
+  const row = page.getByRole("article").filter({ hasText: "Legacy phone" });
+  await row.getByText("Server URL hidden").waitFor();
+  assert.ok(!(await row.textContent()).includes(key.slice(1)));
+  assert.equal(await row.getByRole("button", { name: /Enable/ }).count(), 0);
+  await row.getByRole("button", { name: /Edit/ }).click();
+  const editor = page.getByRole("dialog");
+  const url = editor.getByLabel("Server URL");
+  const device = editor.getByLabel("Device key");
+  assert.ok(await url.evaluate((input) => input.validity.valueMissing));
+  assert.ok(await device.evaluate((input) => input.validity.valueMissing));
+  await url.fill(`https://${providerHost}`);
+  await device.fill(randomBytes(16).toString("hex"));
+  const saved = requestOf(page, "PUT", "/api/targets/legacy-bark");
+  await editor.getByRole("button", { name: "Save target" }).click();
+  const response = await saved;
+  assert.equal(response.status(), 200);
+  assert.deepEqual((await response.json()).config, { server_base_url: `https://${providerHost}` });
+  await row.getByRole("button", { name: "Enable Legacy phone" }).waitFor();
+  assert.equal(f.providerCalls.length, 0);
+});
+
+test("leaving a failed receipt cancels opening its editor; a deleted target cannot be repaired", { timeout: 25_000 }, async (t) => {
+  const { f, target, page, detail } = await composerFixture(t);
+  const headers = { authorization: `Bearer ${f.admin}`, "content-type": "application/json" };
+  const result = await fetch(new URL("/api/messages", f.base), {
+    method: "POST", headers, body: JSON.stringify({ body: "Review target" }),
+  });
+  assert.equal(result.status, 201);
+  await f.db.prepare("UPDATE deliveries SET status = 'failed', attempts = 5, cycle_attempts = 5, completed_at = ?").bind(f.now).run();
+  await page.getByRole("button", { name: "Failed deliveries", exact: true }).click();
+  const row = page.getByRole("button", { name: /Review target/ });
+  await row.click();
+  const held = Promise.withResolvers(), release = Promise.withResolvers(), done = Promise.withResolvers();
+  await page.route(new URL("/api/targets", f.base).href, async (route) => {
+    const response = await route.fetch();
+    held.resolve();
+    await release.promise;
+    await route.fulfill({ response }).catch(() => undefined);
+    done.resolve();
+  }, { times: 1 });
+  const edit = detail.getByRole("button", { name: "Edit target" });
+  const retry = detail.getByRole("button", { name: "Retry failed delivery" });
+  try {
+    await edit.click();
+    await held.promise;
+    assert.ok(await retry.isDisabled());
+    await detail.getByRole("button", { name: "Back to messages" }).click();
+    await row.waitFor();
+  } finally {
+    release.resolve();
+  }
+  await done.promise;
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await page.getByRole("dialog").count(), 0);
+  await row.click();
+  await edit.waitFor();
+  await detail.getByRole("checkbox", { name: "Select for batch retry" }).check();
+  const batch = page.getByRole("button", { name: "Retry selected deliveries" });
+  await batch.waitFor();
+  const removed = await fetch(new URL(`/api/targets/${target.id}?revision=0`, f.base), { method: "DELETE", headers });
+  assert.equal(removed.status, 204);
+  await edit.click();
+  await detail.getByText(/This delivery can’t be retried/).waitFor();
+  assert.equal(await page.getByRole("dialog").count(), 0);
+  assert.equal(await retry.count(), 0);
+  assert.equal(await edit.count(), 0);
+  await batch.waitFor({ state: "detached" });
+  assert.deepEqual(await f.db.prepare("SELECT target_id, status FROM deliveries").first(), { target_id: null, status: "failed" });
+  assert.equal(f.providerCalls.length, 0);
+});
+
+test("deletion during repair invalidates the open failed delivery and its batch selection", { timeout: 25_000 }, async (t) => {
+  const { f, target, page, detail } = await composerFixture(t);
+  const headers = { authorization: `Bearer ${f.admin}`, "content-type": "application/json" };
+  const result = await fetch(new URL("/api/messages", f.base), {
+    method: "POST", headers, body: JSON.stringify({ body: "Repair conflict" }),
+  });
+  assert.equal(result.status, 201);
+  await f.db.prepare("UPDATE deliveries SET status = 'failed', attempts = 5, cycle_attempts = 5, completed_at = ?").bind(f.now).run();
+  await page.getByRole("button", { name: "Failed deliveries", exact: true }).click();
+  await page.getByRole("button", { name: /Repair conflict/ }).click();
+  await detail.getByRole("checkbox", { name: "Select for batch retry" }).check();
+  await detail.getByRole("button", { name: "Edit target" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Topic").fill("corrected");
+  const path = `/api/targets/${target.id}`;
+  assert.equal((await fetch(new URL(path, f.base), { method: "DELETE", headers })).status, 204);
+  // The write's 404 is authoritative even if the subsequent list read fails.
+  await page.route(new URL("/api/targets", f.base).href, (route) =>
+    route.fulfill({ status: 503, json: { detail: "storage_unavailable" } }), { times: 1 });
+  const saved = requestOf(page, "PUT", path);
+  await dialog.getByRole("button", { name: "Save target" }).click();
+  assert.equal((await saved).status(), 404);
+  await dialog.getByText(/This target was deleted/).waitFor();
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await detail.getByText(/This delivery can’t be retried/).waitFor();
+  assert.equal(await detail.getByRole("button", { name: /Edit target|Retry failed/ }).count(), 0);
+  await page.getByRole("group", { name: "Batch retry" }).waitFor({ state: "detached" });
+  assert.deepEqual(await f.db.prepare("SELECT target_id, status FROM deliveries").first(), { target_id: null, status: "failed" });
+});
+
+test("an older zero-failure summary cannot clear a later selection", { timeout: 25_000 }, async (t) => {
+  const { f, page, detail } = await composerFixture(t);
+  const result = await fetch(new URL("/api/messages", f.base), {
+    method: "POST", headers: { authorization: `Bearer ${f.admin}`, "content-type": "application/json" },
+    body: JSON.stringify({ title: "Later failure", body: "x".repeat(4096) }),
+  });
+  assert.equal(result.status, 201);
+  const refresh = page.getByRole("button", { name: "Refresh messages", exact: true });
+  await refresh.click();
+  const row = page.getByRole("button", { name: /Later failure.*Queued/ });
+  await row.waitFor();
+  const held = Promise.withResolvers(), release = Promise.withResolvers();
+  await page.route(/\/api\/messages\?/, async (route) => {
+    const response = await route.fetch();
+    held.resolve((await response.json()).messages[0].delivery_counts.failed);
+    await release.promise;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  const select = detail.getByRole("checkbox", { name: "Select for batch retry" });
+  try {
+    await refresh.click();
+    assert.equal(await held.promise, 0);
+    await f.scheduled();
+    await row.click();
+    await select.check();
+  } finally {
+    release.resolve();
+  }
+  await detail.getByRole("button", { name: "Back to messages" }).click();
+  await page.waitForFunction(() => !document.querySelector(".refresh-button").disabled);
+  assert.equal(await page.getByRole("group", { name: "Batch retry" }).count(), 1);
+});
+
+test("a lost batch response on the list removes selections confirmed queued by fresh summaries", { timeout: 25_000 }, async (t) => {
+  const { f, target, page, detail } = await composerFixture(t);
+  await seedOlderHistory(f, target.id);
+  await f.db.prepare("UPDATE deliveries SET status = 'failed', attempts = 5, cycle_attempts = 5, completed_at = ? WHERE status = 'pending'").bind(f.now).run();
+  await page.getByRole("button", { name: "Refresh messages", exact: true }).click();
+  for (const title of [/Earlier failed receipt/, /Earlier pending receipt/]) {
+    await page.getByRole("button", { name: title }).click();
+    await detail.getByRole("checkbox", { name: "Select for batch retry" }).check();
+    await detail.getByRole("button", { name: "Back to messages" }).click();
+  }
+  await page.route(new URL("/api/deliveries/retry", f.base).href, async (route) => {
+    assert.equal((await route.fetch()).status(), 200);
+    await route.abort("connectionreset");
+  }, { times: 1 });
+  await page.getByRole("button", { name: "Retry selected deliveries" }).click();
+  await page.getByRole("alert").filter({ hasText: /confirm.*retry/i }).waitFor();
+  await page.getByRole("button", { name: /Earlier failed receipt.*Queued/ }).waitFor();
+  await page.getByRole("button", { name: /Earlier pending receipt.*Queued/ }).waitFor();
+  await page.getByRole("group", { name: "Batch retry" }).waitFor({ state: "detached" });
+  assert.equal(await f.db.prepare("SELECT COUNT(*) AS n FROM deliveries WHERE status = 'pending'").first("n"), 2);
+});
+
+test("a lost batch response reconciles the open delivery without repeating the write", { timeout: 25_000 }, async (t) => {
+  const { f, target, page, detail } = await composerFixture(t);
+  await seedOlderHistory(f, target.id);
+  await page.getByRole("button", { name: "Failed deliveries", exact: true }).click();
+  await page.getByRole("button", { name: /Earlier failed receipt/ }).click();
+  await detail.getByRole("checkbox", { name: "Select for batch retry" }).check();
+  const batch = page.getByRole("button", { name: "Retry selected deliveries" });
+  let writes = 0;
+  await page.route(new URL("/api/deliveries/retry", f.base).href, async (route) => {
+    writes++;
+    const response = await route.fetch();
+    assert.equal(response.status(), 200);
+    await route.abort("connectionreset");
+  });
+  await batch.click();
+  await page.getByRole("alert").filter({ hasText: /confirm.*retry/i }).waitFor();
+  await detail.getByRole("article").getByText("Queued", { exact: true }).waitFor();
+  await batch.waitFor({ state: "detached" });
+  assert.equal(await page.locator(".retry-outcome").count(), 0, "a lost response is not a confirmed outcome");
+  assert.equal(writes, 1);
+  assert.equal(f.providerCalls.length, 0);
+  f.providerStatus = 204;
+  await f.scheduled();
+  assert.deepEqual(f.providerCalls.map(({ message }) => message), ["Earlier failed receipt"]);
+  assert.equal(await f.db.prepare("SELECT status FROM deliveries WHERE id = ?").bind(historyId(0)).first("status"), "sent");
+});
+
+test("a confirmed repair allows retry even if refreshing the target list fails", { timeout: 25_000 }, async (t) => {
+  const { f, target, page, detail } = await composerFixture(t);
+  await seedOlderHistory(f, target.id);
+  await page.getByRole("button", { name: "Failed deliveries", exact: true }).click();
+  await page.getByRole("button", { name: /Earlier failed receipt/ }).click();
+  const edit = detail.getByRole("button", { name: "Edit target" });
+  await edit.click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Topic").fill("after-repair");
+  await page.route(new URL("/api/targets", f.base).href, (route) =>
+    route.fulfill({ status: 503, json: { detail: "storage_unavailable" } }), { times: 1 });
+  const saved = requestOf(page, "PUT", `/api/targets/${target.id}`);
+  await dialog.getByRole("button", { name: "Save target" }).click();
+  assert.equal((await saved).status(), 200);
+  await page.getByRole("alert").filter({ hasText: /Your change was saved/ }).waitFor();
+  assert.equal(await edit.getAttribute("aria-disabled"), "true");
+  const retry = detail.getByRole("button", { name: "Retry failed delivery" });
+  assert.ok(await retry.isEnabled());
+  const retried = requestOf(page, "POST", `/api/deliveries/${historyId(0)}/retry`);
+  await retry.click();
+  assert.equal((await retried).status(), 200);
+  assert.equal(f.providerCalls.length, 0);
+  f.providerStatus = 204;
+  await f.scheduled();
+  assert.deepEqual(f.providerCalls.map(({ topic }) => topic), ["after-repair"]);
+});
+
+test("a batch started on the list updates a receipt opened before confirmation", { timeout: 25_000 }, async (t) => {
+  const { f, target, page, detail } = await composerFixture(t);
+  await seedOlderHistory(f, target.id);
+  await page.getByRole("button", { name: "Failed deliveries", exact: true }).click();
+  const row = page.getByRole("button", { name: /Earlier failed receipt/ });
+  await row.click();
+  await detail.getByRole("checkbox", { name: "Select for batch retry" }).check();
+  await detail.getByRole("button", { name: "Back to messages" }).click();
+  const held = Promise.withResolvers(), release = Promise.withResolvers();
+  await page.route(new URL("/api/deliveries/retry", f.base).href, async (route) => {
+    held.resolve();
+    await release.promise;
+    await route.continue();
+  });
+  try {
+    await page.getByRole("button", { name: "Retry selected deliveries" }).click();
+    await held.promise;
+    await row.click();
+    await detail.getByRole("article").getByText("Failed", { exact: true }).waitFor();
+    await page.route(new URL(`/api/messages/${historyId(0)}`, f.base).href, (route) =>
+      route.fulfill({ status: 503, json: { detail: "storage_unavailable" } }));
+  } finally {
+    release.resolve();
+  }
+  await detail.getByRole("alert").waitFor();
+  assert.equal(await f.db.prepare("SELECT status FROM deliveries WHERE id = ?").bind(historyId(0)).first("status"), "pending");
+  assert.equal(await detail.getByRole("button", { name: "Retry failed delivery" }).count(), 0);
+  await detail.getByRole("article").getByText("Queued", { exact: true }).waitFor();
+});
+
+async function retryDeletedTarget(t, batch) {
+  const { f, target, page, detail } = await composerFixture(t);
+  const headers = { authorization: `Bearer ${f.admin}`, "content-type": "application/json" };
+  const response = await fetch(new URL("/api/messages", f.base), {
+    method: "POST", headers, body: JSON.stringify({ title: "Removed destination", body: "x".repeat(4096) }),
+  });
+  const { message_id } = await response.json();
+  await f.scheduled();
+  await page.getByRole("button", { name: "Failed deliveries", exact: true }).click();
+  await page.getByRole("button", { name: /Removed destination/ }).click();
+  const retry = detail.getByRole("button", { name: "Retry failed delivery" });
+  await retry.waitFor();
+  await detail.getByRole("checkbox", { name: "Select for batch retry" }).check();
+  assert.equal((await fetch(new URL(`/api/targets/${target.id}?revision=0`, f.base), { method: "DELETE", headers })).status, 204);
+  await page.route(new URL(`/api/messages/${message_id}`, f.base).href, (route) =>
+    route.fulfill({ status: 503, json: { detail: "storage_unavailable" } }));
+  if (batch) {
+    await page.getByRole("button", { name: "Retry selected deliveries" }).click();
+    await page.locator(".retry-outcome").getByText(/target no longer exists/).waitFor();
+  } else {
+    await retry.click();
+    await page.getByRole("alert").filter({ hasText: /target no longer exists/ }).waitFor();
+  }
+  await detail.getByRole("alert").waitFor();
+  assert.equal(await detail.getByRole("button", { name: /Edit target|Retry failed delivery/ }).count(), 0);
+  assert.equal(await detail.getByRole("checkbox").count(), 0);
+  await detail.getByText(/This delivery can’t be retried/).waitFor();
+  assert.equal(await page.getByRole("group", { name: "Batch retry" }).count(), 0);
+  assert.equal(f.providerCalls.length, 0);
+}
+
+test("a retry rejection for a deleted target overrides stale detail even when refresh fails", { timeout: 25_000 },
+  (t) => retryDeletedTarget(t, false));
+test("a batch skip for a deleted target overrides stale detail even when refresh fails", { timeout: 25_000 },
+  (t) => retryDeletedTarget(t, true));
+
+test("a delayed retry confirmation cannot overwrite a newer terminal attempt", { timeout: 25_000 }, async (t) => {
+  const { f, page, detail } = await composerFixture(t);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const result = await fetch(new URL("/api/messages", f.base), {
+    method: "POST", headers: { authorization: `Bearer ${f.admin}`, "content-type": "application/json" },
+    body: JSON.stringify({ body: "x".repeat(4096) }),
+  });
+  const { message_id } = await result.json();
+  await f.scheduled();
+  await page.getByRole("button", { name: "Failed deliveries", exact: true }).click();
+  await detail.getByText(/^1 attempt · Completed/).waitFor();
+  const id = await f.db.prepare("SELECT id FROM deliveries").first("id");
+  const held = Promise.withResolvers(), release = Promise.withResolvers();
+  await page.route(new URL(`/api/deliveries/${id}/retry`, f.base).href, async (route) => {
+    const response = await route.fetch();
+    held.resolve(response.status());
+    await release.promise;
+    await route.fulfill({ response });
+  });
+  try {
+    await detail.getByRole("button", { name: "Retry failed delivery" }).click();
+    assert.equal(await held.promise, 200);
+    await f.scheduled();
+    await page.getByRole("button", { name: "Refresh messages", exact: true }).click();
+    await detail.getByText(/^2 attempts · Completed/).waitFor();
+    await page.route(new URL(`/api/messages/${message_id}`, f.base).href, (route) =>
+      route.fulfill({ status: 503, json: { detail: "storage_unavailable" } }));
+  } finally {
+    release.resolve();
+  }
+  await detail.getByRole("alert").waitFor();
+  assert.equal(await detail.getByRole("article").getByText("Failed", { exact: true }).count(), 1);
+  assert.deepEqual(await f.db.prepare("SELECT status, attempts FROM deliveries").first(), { status: "failed", attempts: 2 });
+  assert.equal(f.providerCalls.length, 0);
+});
+
+test("retry feedback requires confirmation and survives a failed follow-up read", { timeout: 25_000 }, async (t) => {
+  const { f, target, page, detail } = await composerFixture(t);
+  await seedOlderHistory(f, target.id);
+  await page.getByRole("button", { name: "Failed deliveries", exact: true }).click();
+  await page.getByRole("button", { name: /Earlier failed receipt/ }).click();
+  const id = historyId(0);
+  const retry = detail.getByRole("button", { name: "Retry failed delivery" });
+  const select = detail.getByRole("checkbox", { name: "Select for batch retry" });
+  await select.check();
+  const batch = page.getByRole("button", { name: "Retry selected deliveries" });
+  const unknown = page.getByRole("alert").filter({ hasText: /confirm.*retry/i });
+  const singlePath = `/api/deliveries/${id}/retry`;
+  for (const [path, button, json] of [
+    ["/api/deliveries/retry", batch, { results: [] }],
+    ["/api/deliveries/retry", batch, { results: [{ delivery_id: "different", status: "requeued" }] }],
+    ["/api/deliveries/retry", batch, { results: [{ delivery_id: id, status: "skipped", reason: "unknown" }] }],
+    [singlePath, retry, { id, status: "sent" }],
+    [singlePath, retry, { id: "different", status: "pending" }],
+  ]) {
+    await page.route(new URL(path, f.base).href, (route) => route.fulfill({ status: 200, json }), { times: 1 });
+    const posting = requestOf(page, "POST", path);
+    await button.click();
+    assert.equal((await posting).status(), 200);
+    await unknown.or(page.locator(".retry-outcome")).waitFor();
+    assert.equal(await page.locator(".retry-outcome").count(), 0, "an invalid reply is not a retry outcome");
+    assert.ok(await select.isChecked());
+  }
+  assert.equal(await f.db.prepare("SELECT status FROM deliveries WHERE id = ?").bind(id).first("status"), "failed");
+  const detailUrl = new URL(`/api/messages/${id}`, f.base).href;
+  const unavailable = (route) => route.fulfill({ status: 503, json: { detail: "storage_unavailable" } });
+  await page.route(detailUrl, unavailable);
+  const confirmed = requestOf(page, "POST", singlePath);
+  await retry.click();
+  assert.equal((await confirmed).status(), 200);
+  await detail.getByRole("alert").waitFor();
+  assert.equal(await retry.count(), 0, "the failed status predating a confirmed retry is obsolete");
+  await detail.getByText("Queued", { exact: true }).first().waitFor();
+  assert.equal(f.providerCalls.length, 0);
+  f.providerStatus = 204;
+  await f.scheduled();
+  await page.unroute(detailUrl, unavailable);
+  await detail.getByText("Sent", { exact: true }).waitFor();
+  assert.deepEqual(f.providerCalls.map(({ message }) => message), ["Earlier failed receipt"]);
 });
 
 test("composer retries an unconfirmed receipt without queuing a second delivery", { timeout: 25_000 }, async (t) => {
@@ -883,6 +1464,71 @@ test("composer retries an unconfirmed receipt without queuing a second delivery"
   await confirmationError.waitFor();
   await recover(kept.id, "Kept while away");
   assert.equal((await storedReceipts()).filter((receipt) => receipt.body === "Draft survives navigation").length, 1);
+});
+
+test("a rejected edit does not replace the original unconfirmed receipt key", { timeout: 25_000 }, async (t) => {
+  const { f, target, page, navigation, openComposer, title, body, store, storedReceipts, dropConfirmation, recover } = await composerFixture(t);
+  await openComposer.click();
+  await title.fill("Original");
+  await body.fill("Accepted without confirmation");
+  await dropConfirmation();
+  const [original] = await storedReceipts();
+  const changeAvailability = async (enabled, revision) => {
+    const response = await fetch(new URL(`/api/targets/${target.id}`, f.base), {
+      method: "PATCH",
+      headers: { authorization: `Bearer ${f.admin}`, "content-type": "application/json" },
+      body: JSON.stringify({ enabled, revision }),
+    });
+    assert.equal(response.status, 204);
+  };
+  await changeAvailability(false, 0);
+  await body.fill("This edit is rejected");
+  const rejected = requestOf(page, "POST", "/api/messages");
+  await store.click();
+  assert.equal((await rejected).status(), 400);
+  await page.getByRole("alert").filter({ hasText: /no default target is enabled/ }).waitFor();
+  await changeAvailability(true, 1);
+  await navigation.getByRole("button", { name: "Messages", exact: true }).click();
+  await openComposer.click();
+  await body.fill(original.body);
+  await recover(original.id, "Original");
+  assert.deepEqual(await storedReceipts(), [original]);
+});
+
+test("the composer can restore an unconfirmed draft without submitting the changed message", { timeout: 25_000 }, async (t) => {
+  const { page, navigation, openComposer, title, body, storedReceipts, dropConfirmation, confirmationError, recover } = await composerFixture(t);
+  await openComposer.click();
+  await title.fill("Restore me");
+  await body.fill("Original text");
+  const priority = page.getByLabel("Priority", { exact: true });
+  const explicit = page.getByRole("radio", { name: "Choose specific targets" });
+  const inbox = page.getByRole("checkbox", { name: /Fixture inbox/ });
+  await priority.selectOption("5");
+  await explicit.check();
+  await inbox.check();
+  await dropConfirmation();
+  const [original] = await storedReceipts();
+  await priority.selectOption("2");
+  assert.equal(await confirmationError.count(), 0, "a changed draft must not promise a duplicate-free retry");
+  await inbox.uncheck();
+  await page.getByRole("radio", { name: /Automatic/ }).check();
+  await title.fill("Other title");
+  await body.fill("Other text");
+  await navigation.getByRole("button", { name: "Messages", exact: true }).click();
+  await openComposer.click();
+  await page.getByText(/will send a new message/).waitFor();
+  await checkLayout(page, "restore");
+  await page.getByRole("button", { name: "Restore unconfirmed draft" }).click();
+  await confirmationError.waitFor();
+  assert.ok(await body.evaluate((input) => document.activeElement === input));
+  assert.equal(await title.inputValue(), "Restore me");
+  assert.equal(await body.inputValue(), original.body);
+  assert.equal(await priority.inputValue(), "5");
+  assert.ok(await explicit.isChecked());
+  assert.ok(await inbox.isChecked());
+  assert.deepEqual(await storedReceipts(), [original]);
+  await recover(original.id, "Restore me");
+  assert.deepEqual(await storedReceipts(), [original]);
 });
 
 test("composer recovers an unchanged explicit receipt after its target becomes unavailable", { timeout: 25_000 }, async (t) => {
@@ -962,6 +1608,50 @@ test("composer treats a successful HTTP response without receipt fields as uncon
   await sendWithInvalidReceipt({ message_id: " ", duplicate: true }, 200);
   await recover(original.id, "Missing receipt fields");
   assert.deepEqual(await storedReceipts(), [original]);
+});
+
+test("cleanup requires confirmation and never reports an unconfirmed deletion count", { timeout: 25_000 }, async (t) => {
+  const { f, target, page, navigation } = await composerFixture(t);
+  await seedOlderHistory(f, target.id);
+  await navigation.getByRole("button", { name: "Connection" }).click();
+  const open = page.getByRole("button", { name: "Clean up delivered history" });
+  const dialog = page.getByRole("dialog", { name: "Clean up delivered history?" });
+  const clean = dialog.getByRole("button", { name: "Clean up history", exact: true });
+  const writes = [];
+  page.on("request", (request) => {
+    if (request.method() === "POST") writes.push(new URL(request.url()).pathname);
+  });
+  await open.click();
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await dialog.waitFor({ state: "detached" });
+  assert.deepEqual(writes, []);
+  const committed = Promise.withResolvers(), release = Promise.withResolvers();
+  await page.route(new URL("/api/cleanup", f.base).href, async (route) => {
+    const response = await route.fetch();
+    committed.resolve(await response.json());
+    await release.promise;
+    await route.fulfill({ status: response.status(), json: {} });
+  }, { times: 1 });
+  try {
+    await open.click();
+    await clean.click();
+    assert.deepEqual(await committed.promise, { deleted: 1 });
+    await page.keyboard.press("Escape");
+    assert.ok(await dialog.isVisible());
+    assert.ok(await dialog.getByRole("button", { name: "Cancel" }).isDisabled());
+  } finally {
+    release.resolve();
+  }
+  await dialog.waitFor({ state: "detached" });
+  assert.equal(await page.getByText(/Removed undefined/).count(), 0);
+  await page.getByText(/couldn’t confirm.*cleanup/i).waitFor();
+  assert.deepEqual(writes, ["/api/cleanup"]);
+  assert.deepEqual((await f.db.prepare("SELECT id FROM messages WHERE id IN (?1, ?2, ?3) ORDER BY id")
+    .bind(historyId(0), historyId(1), historyId(2)).all()).results, [{ id: historyId(0) }, { id: historyId(1) }]);
+  await open.click();
+  await clean.click();
+  await page.getByText(/Removed 0 fully delivered messages/).waitFor();
+  assert.deepEqual(writes, ["/api/cleanup", "/api/cleanup"]);
 });
 
 test("dashboard explains due deliveries while delivery scans are not running", { timeout: 30_000 }, async (t) => {
@@ -1052,6 +1742,62 @@ test("dashboard explains due deliveries while delivery scans are not running", {
     assert.equal(headers.cookie, undefined);
   }
   t.diagnostic(`Health requests without credentials: ${healthRequests.length}; the warning appeared for not_scanned and stale with due work, and not for zero due or an active scheduler.`);
+});
+
+test("target writes need the expected confirmation, not just a successful status", { timeout: 25_000 }, async (t) => {
+  const { f, target, page, navigation } = await composerFixture(t);
+  const synced = requestOf(page, "GET", "/api/targets");
+  await navigation.getByRole("button", { name: "Targets", exact: true }).click();
+  await synced;
+  await page.getByRole("button", { name: "Add target", exact: true }).click();
+  const editor = page.getByRole("dialog");
+  await editor.getByLabel("Target name").fill("Second inbox");
+  await editor.getByLabel("Provider").selectOption("ntfy");
+  await editor.getByLabel("Server URL").fill(target.config.server_base_url);
+  await editor.getByLabel("Topic").fill("second");
+  const created = Promise.withResolvers();
+  await page.route(new URL("/api/targets", f.base).href, async (route) => {
+    const response = await route.fetch();
+    created.resolve(await response.json());
+    await route.fulfill({ status: response.status(), json: {} });
+  }, { times: 1 });
+  await editor.getByRole("button", { name: "Create target" }).click();
+  const second = await created.promise;
+  const unknown = editor.getByRole("alert").filter({ hasText: /couldn’t confirm/i });
+  await unknown.or(page.getByText("Target created.", { exact: true })).waitFor();
+  assert.equal(await page.getByText("Target created.", { exact: true }).count(), 0, "missing ID is not a creation confirmation");
+  assert.equal(await editor.getByLabel("Topic").inputValue(), "second");
+  await editor.getByRole("button", { name: "Cancel" }).click();
+  await page.getByRole("button", { name: "Edit Second inbox" }).click();
+  const path = `/api/targets/${second.id}`;
+  const url = new URL(path, f.base).href;
+  await editor.getByLabel("Topic").fill("corrected");
+  const save = editor.getByRole("button", { name: "Save target" });
+  for (const [status, json] of [[200, second], [200, { ...target, revision: 1 }], [503, { detail: "storage_unavailable" }]]) {
+    await page.route(url, (route) => route.fulfill({ status, json }), { times: 1 });
+    const saving = requestOf(page, "PUT", path);
+    await save.click();
+    assert.equal((await saving).status(), status);
+    await unknown.waitFor();
+    assert.equal(await editor.getByLabel("Topic").inputValue(), "corrected");
+  }
+  await page.route(url, (route) => route.fulfill({ status: 503, json: { detail: "auth_not_configured" } }), { times: 1 });
+  await save.click();
+  await editor.getByRole("alert").filter({ hasText: /authentication isn’t configured/ }).waitFor();
+  await save.click();
+  await editor.waitFor({ state: "detached" });
+  await page.getByText("corrected", { exact: true }).waitFor();
+  for (const [action, method] of [["Disable", "PATCH"], ["Delete", "DELETE"]]) {
+    await page.route(url + (method === "DELETE" ? "?revision=1" : ""), (route) =>
+      route.fulfill({ status: 200, json: {} }), { times: 1 });
+    await page.getByRole("button", { name: `${action} Second inbox` }).click();
+    if (method === "DELETE") await editor.getByRole("button", { name: "Delete target" }).click();
+    await page.getByRole("alert").filter({ hasText: /couldn’t confirm/i }).waitFor();
+  }
+  assert.deepEqual((await f.db.prepare("SELECT name, enabled, revision FROM targets ORDER BY name").all()).results, [
+    { name: "Fixture inbox", enabled: 1, revision: 0 },
+    { name: "Second inbox", enabled: 1, revision: 1 },
+  ]);
 });
 
 test("target editor starts from the saved target after another session changed it", { timeout: 25_000 }, async (t) => {
@@ -1239,6 +1985,8 @@ test("the dashboard still connects when the browser blocks site storage", { time
   });
   await page.goto(f.base.href);
   await login(page).waitFor();
+  await page.getByLabel("Appearance").selectOption("dark");
+  await page.locator('html[data-theme="dark"]').waitFor();
   await page.getByLabel("Management token", { exact: true }).fill(f.admin);
   await page.getByRole("button", { name: "Connect", exact: true }).click();
   await page.getByRole("heading", { name: "Your inbox is ready" }).waitFor();
@@ -1351,6 +2099,10 @@ test("disabling a target checks the routing rules saved by another session", { t
   assert.equal((await opened).status(), 200);
   await page.getByRole("heading", { name: "Spare default", exact: true }).waitFor();
 
+  await page.getByRole("button", { name: "Add rule", exact: true }).click();
+  const draft = page.getByRole("region", { name: "Rule 1", exact: true });
+  await draft.getByRole("checkbox", { name: "Spare default" }).check();
+  const draftId = await draft.locator("code").textContent();
   // After this tab loaded its rules, another session saves one that selects the inbox.
   const saved = await post("/api/routing", "PUT", {
     revision: 0,
@@ -1369,4 +2121,187 @@ test("disabling a target checks the routing rules saved by another session", { t
   await dialog.waitFor({ state: "detached" });
   assert.deepEqual(writes, []);
   assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("aria-label")), "Disable Fixture inbox");
+  assert.equal(await draft.locator("code").textContent(), draftId, "reviewing live rules must not replace the draft");
+  const save = page.getByRole("button", { name: "Save all rules" });
+  const conflict = requestOf(page, "PUT", "/api/routing");
+  await save.click();
+  assert.equal((await conflict).status(), 409);
+  await page.getByRole("alert").filter({ hasText: /Routing rules changed/ }).waitFor();
+  assert.ok(await save.isDisabled());
+  const reload = page.getByRole("button", { name: "Reload rules" });
+  const discard = page.getByRole("button", { name: "Discard draft and reload", exact: true });
+  await reload.click();
+  await page.getByRole("button", { name: "Keep editing" }).click();
+  assert.equal(await draft.locator("code").textContent(), draftId);
+  await page.route(new URL("/api/routing", f.base).href, (route) =>
+    route.fulfill({ status: 503, json: { detail: "storage_unavailable" } }), { times: 1 });
+  await reload.click();
+  await discard.click();
+  await page.getByRole("alert").filter({ hasText: /Couldn’t load routing rules/ }).waitFor();
+  assert.equal(await draft.locator("code").textContent(), draftId, "a failed reload must not discard the draft");
+  await reload.click();
+  await discard.click();
+  await draft.getByText("saved-elsewhere", { exact: true }).waitFor();
+  assert.ok(await draft.getByRole("checkbox", { name: "Fixture inbox" }).isChecked());
+  await draft.getByRole("button", { name: "Remove rule 1" }).click();
+  const cleared = requestOf(page, "PUT", "/api/routing");
+  await save.click();
+  assert.deepEqual(await (await cleared).json(), { revision: 2, rules: [] });
+});
+
+async function twoDefaults(t) {
+  const fixture = await composerFixture(t);
+  const { f, target, page, navigation } = fixture;
+  const headers = { authorization: `Bearer ${f.admin}`, "content-type": "application/json" };
+  const spare = await fetch(new URL("/api/targets", f.base), {
+    method: "POST", headers,
+    body: JSON.stringify({ name: "Spare", kind: target.kind, is_default: true, config: { ...target.config, topic: "spare" } }),
+  });
+  assert.equal(spare.status, 201);
+  const { id, revision } = await spare.json();
+  const loaded = requestOf(page, "GET", "/api/routing");
+  await navigation.getByRole("button", { name: "Targets", exact: true }).click();
+  assert.equal((await loaded).status(), 200);
+  await page.getByRole("button", { name: "Disable Spare", exact: true }).waitFor();
+  const disableSpare = async () => {
+    const changed = await fetch(new URL(`/api/targets/${id}`, f.base), {
+      method: "PATCH", headers, body: JSON.stringify({ enabled: false, revision }),
+    });
+    assert.equal(changed.status, 204);
+  };
+  const writes = [];
+  page.on("request", (request) => {
+    if (request.method() !== "GET") writes.push(new URL(request.url()).pathname);
+  });
+  return { ...fixture, headers, disableSpare, writes };
+}
+
+test("losing the other default requires review before disabling the last one", { timeout: 25_000 }, async (t) => {
+  const { f, target, page, storedReceipts, headers, disableSpare, writes } = await twoDefaults(t);
+  await disableSpare();
+  const disable = page.getByRole("button", { name: "Disable Fixture inbox" });
+  const dialog = page.getByRole("dialog", { name: "Disable delivery target?" });
+  await disable.click();
+  await dialog.or(page.getByRole("button", { name: "Enable Fixture inbox" })).waitFor();
+  assert.deepEqual(writes, [], "the other default was disabled after this page loaded");
+  await dialog.getByText(/only enabled default target/).waitFor();
+  await dialog.getByRole("button", { name: "Keep enabled" }).click();
+  const send = () => fetch(new URL("/api/ingest", f.base), {
+    method: "POST", headers: { ...headers, authorization: `Bearer ${f.ingest}` }, body: JSON.stringify({ body: "Use defaults" }),
+  });
+  const accepted = await send();
+  assert.equal(accepted.status, 201);
+  const { message_id } = await accepted.json();
+  assert.equal(await f.db.prepare("SELECT target_id FROM deliveries WHERE message_id = ?").bind(message_id).first("target_id"), target.id);
+  await disable.click();
+  await dialog.getByRole("button", { name: "Disable target", exact: true }).click();
+  await page.getByRole("button", { name: "Enable Fixture inbox" }).waitFor();
+  const rejected = await send();
+  assert.equal(rejected.status, 400);
+  assert.deepEqual(await rejected.json(), { detail: "no_targets" });
+  assert.deepEqual(writes, [`/api/targets/${target.id}`]);
+  assert.deepEqual(await storedReceipts(), [{ id: message_id, body: "Use defaults", deliveries: 1 }]);
+});
+
+test("a failed target refresh or a disconnect during review cannot disable a target", { timeout: 25_000 }, async (t) => {
+  const { f, page, target, writes } = await twoDefaults(t);
+  const disable = page.getByRole("button", { name: "Disable Fixture inbox" });
+  await page.route(new URL("/api/targets", f.base).href, (route) =>
+    route.fulfill({ status: 503, json: { detail: "storage_unavailable" } }), { times: 1 });
+  await disable.click();
+  await page.getByRole("alert").waitFor();
+  assert.deepEqual(writes, []);
+
+  const checking = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const done = Promise.withResolvers();
+  await page.route(new URL("/api/routing", f.base).href, async (route) => {
+    const response = await route.fetch();
+    checking.resolve();
+    await release.promise;
+    await route.fulfill({ response }).catch(() => undefined);
+    done.resolve();
+  }, { times: 1 });
+  try {
+    await disable.click();
+    await checking.promise;
+    await page.getByRole("button", { name: "Disconnect", exact: true }).click();
+    await login(page).waitFor();
+  } finally {
+    release.resolve();
+  }
+  await done.promise;
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.deepEqual(writes, []);
+  assert.equal(await f.db.prepare("SELECT enabled FROM targets WHERE id = ?").bind(target.id).first("enabled"), 1);
+});
+
+test("an edit that would remove a newly last default pauses with the draft intact", { timeout: 25_000 }, async (t) => {
+  const { f, target, page, writes, disableSpare } = await twoDefaults(t);
+  await page.getByRole("button", { name: "Edit Fixture inbox" }).click();
+  const editor = page.getByRole("dialog", { name: "Edit target" });
+  await editor.getByLabel("Target name").fill("Revised name");
+  await editor.getByRole("checkbox", { name: "Fallback default target" }).uncheck();
+  assert.equal(await editor.getByText(/only enabled default target/).count(), 0);
+  await disableSpare();
+  await editor.getByRole("button", { name: "Save target" }).click();
+  await editor.getByText(/only enabled default target/).or(page.getByRole("heading", { name: "Revised name" })).waitFor();
+  assert.deepEqual(writes, []);
+  assert.equal(await editor.getByLabel("Target name").inputValue(), "Revised name");
+  await editor.getByRole("button", { name: "Save target" }).click();
+  await page.getByRole("heading", { name: "Revised name" }).waitFor();
+  assert.deepEqual(writes, [`/api/targets/${target.id}`]);
+  assert.equal(await f.db.prepare("SELECT is_default FROM targets WHERE id = ?").bind(target.id).first("is_default"), 0);
+});
+
+test("a 401 during the final routing check cancels deletion even when targets loaded first", { timeout: 25_000 }, async (t) => {
+  const { f, target, page, writes } = await twoDefaults(t);
+  await page.getByRole("button", { name: "Delete Fixture inbox" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.waitFor();
+  const ready = page.waitForEvent("requestfinished", (req) => new URL(req.url()).pathname === "/api/targets");
+  await page.route(new URL("/api/routing", f.base).href, async (route) => {
+    await ready;
+    await route.fulfill({ status: 401, contentType: "text/plain", body: "Not authorized" });
+  }, { times: 1 });
+  await dialog.getByRole("button", { name: "Delete target" }).click();
+  await login(page).waitFor();
+  assert.equal(await page.evaluate((name) => sessionStorage.getItem(name), tokenStorage), null);
+  assert.deepEqual(writes, [], "no DELETE after the session check failed");
+  assert.equal(await f.db.prepare("SELECT enabled FROM targets WHERE id = ?").bind(target.id).first("enabled"), 1);
+});
+
+test("target deletion reviews the last default and does not delete a newer revision", { timeout: 25_000 }, async (t) => {
+  const { f, target, page, headers, disableSpare, writes } = await twoDefaults(t);
+  const path = `/api/targets/${target.id}`;
+  await page.getByRole("button", { name: "Delete Fixture inbox" }).click();
+  const dialog = page.getByRole("dialog", { name: "Delete delivery target?" });
+  await dialog.waitFor();
+  assert.doesNotMatch(await dialog.textContent(), /only enabled default target/);
+  await disableSpare();
+  await dialog.getByRole("button", { name: "Delete target" }).click();
+  await dialog.getByText(/only enabled default target/).or(page.getByText(/Target deleted\./)).waitFor();
+  assert.deepEqual(writes, [], "the new fallback impact must be reviewed before deletion");
+  assert.match(await dialog.textContent(), /only enabled default target/);
+  const update = await fetch(new URL(path, f.base), {
+    method: "PUT", headers,
+    body: JSON.stringify({ name: "Renamed", kind: target.kind, config: target.config, is_default: true, revision: target.revision }),
+  });
+  assert.equal(update.status, 200);
+  const stale = requestOf(page, "DELETE", path);
+  await dialog.getByRole("button", { name: "Delete target" }).click();
+  assert.equal((await stale).status(), 409);
+  await page.getByRole("alert").filter({ hasText: /target changed/i }).waitFor();
+  const renamed = page.getByRole("button", { name: "Delete Renamed" });
+  await renamed.waitFor();
+  assert.equal(await f.db.prepare("SELECT name FROM targets WHERE id = ?").bind(target.id).first("name"), "Renamed");
+  await renamed.click();
+  await dialog.getByText(/only enabled default target/).waitFor();
+  const confirmed = requestOf(page, "DELETE", path);
+  await dialog.getByRole("button", { name: "Delete target" }).click();
+  const deleted = await confirmed;
+  assert.equal(deleted.status(), 204);
+  assert.equal(new URL(deleted.url()).searchParams.get("revision"), String((await update.json()).revision));
+  await renamed.waitFor({ state: "detached" });
+  assert.deepEqual(writes, [path, path]);
 });

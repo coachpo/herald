@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import { d1 } from "./d1.ts";
 import { deliveryView, deliveryViewColumns, type DeliveryRow } from "./delivery-store.ts";
 import { ApiError } from "./errors.ts";
@@ -11,8 +12,20 @@ type RoutingDecision = {
   matched_rule_ids: string[];
 };
 type Counts = Record<DeliveryRow["status"], number>;
-type SummaryRow = Omit<MessageRow, "title" | "body"> & Counts & { title_preview: string; body_preview: string };
+type Preview = string | number[];
+type SummaryRow = Omit<MessageRow, "title" | "body"> & Counts & { title_preview: Preview; body_preview: Preview };
 type HistoryQuery = { limit: number; before?: HistoryCursor; onlyFailed: boolean };
+
+// SQLite's text substr stops at NUL. Only in that case return a bounded
+// byte prefix, allowing four UTF-8 bytes for every preview character.
+function previewColumn(column: "title" | "body") {
+  const bytes = `substr(CAST(receipt.${column} AS BLOB), 1, ${4 * previewLength})`;
+  return `CASE WHEN instr(${bytes}, x'00') THEN ${bytes} ELSE substr(receipt.${column}, 1, ${previewLength}) END`;
+}
+
+function previewText(value: Preview): string {
+  return typeof value === "string" ? value : [...Buffer.from(value).toString("utf8")].slice(0, previewLength).join("");
+}
 
 function receivedAt(seconds: number): string {
   return new Date(seconds * 1000).toISOString();
@@ -36,8 +49,8 @@ export class MessageHistory {
     const { results } = await d1(() => this.db.prepare(`
       WITH page AS (
         SELECT receipt.id, receipt.received_at, receipt.priority,
-               substr(receipt.title, 1, ${previewLength}) AS title_preview,
-               substr(receipt.body, 1, ${previewLength}) AS body_preview
+               ${previewColumn("title")} AS title_preview,
+               ${previewColumn("body")} AS body_preview
         FROM ${source}
         ${before ? `WHERE (${position}.received_at, ${position}.id) < (?2, ?3)` : ""}
         ORDER BY ${position}.received_at DESC, ${position}.id DESC
@@ -55,11 +68,16 @@ export class MessageHistory {
     `).bind(limit + 1, ...(before ?? [])).all<SummaryRow>());
     const last = results[limit - 1];
     return {
-      messages: results.slice(0, limit).map(({ received_at, pending, sending, retry, sent, failed, ...preview }) => ({
-        ...preview,
-        received_at: receivedAt(received_at),
-        delivery_counts: { pending, sending, retry, sent, failed },
-      })),
+      messages: results.slice(0, limit).map((row) => {
+        const { id, priority, pending, sending, retry, sent, failed } = row;
+        return {
+          id, priority,
+          title_preview: previewText(row.title_preview),
+          body_preview: previewText(row.body_preview),
+          received_at: receivedAt(row.received_at),
+          delivery_counts: { pending, sending, retry, sent, failed },
+        };
+      }),
       // The cursor uses the exact D1 number, not the rounded display timestamp.
       next_cursor: results.length > limit ? encodeCursor([last.received_at, last.id]) : null,
     };

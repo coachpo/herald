@@ -77,6 +77,9 @@ function Workspace({ session }: WorkspaceProps) {
           <Messages
             token={session.token}
             report={session.report}
+            targets={session.targets}
+            reloadTargets={session.reloadTargets}
+            routing={routing}
             health={health}
             view={history}
             setView={setHistory}

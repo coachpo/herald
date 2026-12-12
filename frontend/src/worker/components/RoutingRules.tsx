@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { RoutingManager } from "../../hooks/useRouting";
-import { canSelectTarget, isEditableTarget } from "../lib/targetAvailability";
+import { canSelectTarget, isSupportedTarget } from "../lib/targetAvailability";
 import type { RoutingCondition, RoutingRule, Target } from "../../lib/types";
 import { Feedback } from "../../components/Feedback";
 import { Modal } from "../../components/Modal";
@@ -109,17 +109,19 @@ interface RoutingRulesProps {
   readonly manager: RoutingManager;
   readonly targets: readonly Target[];
   readonly targetsLoading: boolean;
+  readonly hints: ReadonlyMap<string, string>;
 }
 
 export function RoutingRules({
   manager,
   targets,
   targetsLoading,
+  hints,
 }: RoutingRulesProps) {
   const [confirmReload, setConfirmReload] = useState(false);
   const busy = manager.loading || manager.saving;
   const selectable = new Set(
-    targets.filter(isEditableTarget).map(({ id }) => id),
+    targets.filter(isSupportedTarget).map(({ id }) => id),
   );
   const unavailableDraftReference = manager.rules.some((rule) => {
     const savedIds = manager.saved?.rules.find(({ id }) => id === rule.id)?.target_ids;
@@ -275,7 +277,8 @@ export function RoutingRules({
                           })}
                         />
                         {target.name}
-                        {!isEditableTarget(target)
+                        {hints.has(target.id) && ` · ${hints.get(target.id)}`}
+                        {!isSupportedTarget(target)
                           ? " · Unsupported target"
                           : !target.enabled ? " · Disabled" : ""}
                       </label>

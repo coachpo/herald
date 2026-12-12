@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { Health, Settings } from "../lib/types";
-import { api, errorText } from "../lib/api";
+import { api, errorText, writeRejected } from "../lib/api";
 import { dateTime } from "../lib/presentation";
 import type { HealthState } from "./hooks/useHealth";
 import { schedulerCauses } from "./components/SchedulerNotice";
@@ -81,7 +81,7 @@ export function Connection({
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
+  const [cleanupResult, setCleanupResult] = useState<number | "unconfirmed" | null>(null);
   const cleanupRequest = useRef<AbortController | null>(null);
   useEffect(() => () => cleanupRequest.current?.abort(), []);
   const cleanup = async () => {
@@ -90,20 +90,23 @@ export function Connection({
     cleanupRequest.current = controller;
     setBusy(true);
     setError("");
-    setNotice("");
+    setCleanupResult(null);
     try {
       const result = await api<{ deleted: number }>(token, "/cleanup", {
         method: "POST",
         signal: controller.signal,
       });
       if (controller.signal.aborted) return;
-      setNotice(
-        `Removed ${result.deleted} fully delivered message${result.deleted === 1 ? "" : "s"}. Unfinished and failed deliveries were kept.`,
-      );
+      if (!Number.isSafeInteger(result?.deleted) || result.deleted < 0) throw new Error("Invalid cleanup result");
+      setCleanupResult(result.deleted);
       setConfirm(false);
     } catch (failure) {
       if (controller.signal.aborted) return;
-      setError(errorText(failure));
+      if (writeRejected(failure)) setError(errorText(failure));
+      else {
+        setCleanupResult("unconfirmed");
+        setConfirm(false);
+      }
       report(failure);
     } finally {
       if (!controller.signal.aborted) {
@@ -202,7 +205,16 @@ export function Connection({
             <Icon name="clock" />
             Clean up delivered history
           </button>
-          {notice && <Feedback tone="success">{notice}</Feedback>}
+          {cleanupResult === "unconfirmed" ? (
+            <Feedback tone="warning">
+              Couldn’t confirm the cleanup result. Check Messages before running cleanup again.
+            </Feedback>
+          ) : cleanupResult !== null && (
+            <Feedback tone="success">
+              Removed {cleanupResult} fully delivered message{cleanupResult === 1 ? "" : "s"}.
+              Unfinished and failed deliveries were kept.
+            </Feedback>
+          )}
         </div>
       </section>
       <section className="settings-section">

@@ -1,13 +1,15 @@
 import { useEffect, useId, useRef, useState } from "react";
 import {
   isSupportedKind,
+  routingImpact,
   type EditableTarget,
   type RoutingImpact,
   type TargetAvailability,
 } from "../lib/targetAvailability";
-import type { SupportedKind, TargetInput } from "../../lib/types";
+import type { RoutingRule, SupportedKind, Target, TargetInput } from "../../lib/types";
 import { Feedback } from "../../components/Feedback";
-import type { TargetEditConflict } from "../hooks/useTargets";
+import { Modal } from "../../components/Modal";
+import type { TargetEditConflict, useTargets } from "../hooks/useTargets";
 import { RoutingImpactDetails } from "./RoutingImpactDetails";
 
 const serverHelp = {
@@ -31,7 +33,35 @@ function publishAddress(kind: SupportedKind, value: TargetInput["config"][string
   }
 }
 
-export interface TargetFormProps {
+interface TargetEditorProps {
+  readonly manager: ReturnType<typeof useTargets>;
+  readonly targets: readonly Target[];
+  readonly latestRules: readonly RoutingRule[] | null;
+}
+
+export function TargetEditor({ manager, targets, latestRules }: TargetEditorProps) {
+  if (!manager.editor) return null;
+  const { target, conflict } = manager.editor;
+  const busy = manager.busy === "save" || manager.busy === "review";
+  const impact = (next: TargetAvailability) => target ? routingImpact(target, next, targets, latestRules) : null;
+  return (
+    <Modal title={target ? "Edit target" : "Add delivery target"} onClose={manager.closeEditor} busy={busy}>
+      <TargetForm
+        target={target}
+        busy={busy}
+        error={manager.formError}
+        conflict={conflict}
+        onRefreshConflict={() => void manager.refreshEditorConflict()}
+        onAcceptLatestRevision={manager.acceptLatestRevision}
+        impact={impact}
+        onSubmit={(input, cleared) => manager.save(input, impact(input), cleared)}
+        onCancel={manager.closeEditor}
+      />
+    </Modal>
+  );
+}
+
+interface TargetFormProps {
   readonly target: EditableTarget | null;
   readonly busy: boolean;
   readonly error: string;
@@ -45,7 +75,7 @@ export interface TargetFormProps {
   readonly onCancel: () => void;
 }
 
-export function TargetForm({
+function TargetForm({
   target,
   busy,
   error,
@@ -77,7 +107,10 @@ export function TargetForm({
   const [clearAccessToken, setClearAccessToken] = useState(false);
   const impact = impactOf({ enabled: draft.enabled, is_default: draft.is_default });
   const address = publishAddress(draft.kind, String(draft.config.server_base_url ?? "").trim().replace(/\/+$/, ""));
-  const addressChanged = Boolean(target && address && address !== publishAddress(target.kind, target.config.server_base_url));
+  const addressChanged = Boolean(target && (target.delivery_error ||
+    (address && address !== publishAddress(target.kind, target.config.server_base_url))));
+  const connectionChanged = target && (addressChanged || draft.config.topic !== target.config.topic ||
+    clearAccessToken || String(draft.config[credentialField[draft.kind]] ?? "").trim() !== "");
   const review = conflict?.latest;
   const nameInput = useRef<HTMLInputElement>(null);
   const errorRegion = useRef<HTMLDivElement>(null);
@@ -176,7 +209,7 @@ export function TargetForm({
                     <ul>
                       <li>Target name: {review.name}</li>
                       <li>Provider: {review.kind}</li>
-                      <li>Server URL: <span className="identifier">{String(review.config.server_base_url)}</span></li>
+                      <li>Server URL: <span className="identifier">{String(review.config.server_base_url ?? "Hidden")}</span></li>
                       {review.kind === "ntfy" && <li>Topic: {String(review.config.topic)}</li>}
                       <li>{review.enabled ? "Enabled" : "Disabled"} for new messages</li>
                       <li>{review.is_default ? "Fallback default target" : "Not a fallback default target"}</li>
@@ -302,6 +335,12 @@ export function TargetForm({
             required: !target || addressChanged,
             secret: true,
           })}
+        {connectionChanged && (
+          <Feedback tone="warning">
+            Queued deliveries and manual retries use the new settings on their next attempt.
+            Saving does not requeue failed deliveries.
+          </Feedback>
+        )}
       </fieldset>
 
       <fieldset className="form-section" disabled={busy}>
@@ -333,8 +372,8 @@ export function TargetForm({
           Fallback default target
         </label>
         <p className="field-help">
-          Automatic routing uses enabled default targets only when no rule
-          matches. Existing queued deliveries are not changed.
+          These choices apply to new messages. Automatic routing uses enabled
+          defaults only when no rule matches.
         </p>
         {impact && (
           <Feedback tone="warning">

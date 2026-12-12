@@ -1,8 +1,12 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type Dispatch, type SetStateAction } from "react";
 import { useMessageDetail, useMessages, type HistoryView } from "./hooks/useMessages";
 import { retrySkipText, useDeliveryRetry } from "./hooks/useDeliveryRetry";
+import { useTargets } from "./hooks/useTargets";
+import type { RoutingManager } from "../hooks/useRouting";
+import type { Target } from "../lib/types";
 import { dateTime, deliverySummary } from "../lib/presentation";
 import { MessageDetail } from "./components/MessageDetail";
+import { TargetEditor } from "./components/TargetForm";
 import { SchedulerNotice, schedulerNeedsNotice } from "./components/SchedulerNotice";
 import type { HealthState } from "./hooks/useHealth";
 import { Feedback } from "../components/Feedback";
@@ -11,6 +15,9 @@ import { Icon } from "../components/Icon";
 interface MessagesProps {
   readonly token: string;
   readonly report: (error: unknown) => void;
+  readonly targets: readonly Target[];
+  readonly reloadTargets: (signal?: AbortSignal) => Promise<Target[] | undefined>;
+  readonly routing: RoutingManager;
   readonly health: HealthState;
   readonly view: HistoryView;
   readonly setView: Dispatch<SetStateAction<HistoryView>>;
@@ -28,6 +35,9 @@ function subscribeLayout(change: () => void) {
 export function Messages({
   token,
   report,
+  targets,
+  reloadTargets,
+  routing,
   health,
   view,
   setView,
@@ -48,6 +58,19 @@ export function Messages({
   const summaryCounts = page.messages.find((message) => message.id === detailId)?.delivery_counts;
   const stamp = summaryCounts ? JSON.stringify(summaryCounts) : null;
   const detail = useMessageDetail(token, detailId, report, refresh);
+  const invalidateTarget = (targetId: string) => {
+    detail.markTargetDeleted(targetId);
+    setView((previous) => ({
+      ...previous, retrySelection: previous.retrySelection.filter((entry) => entry.targetId !== targetId),
+    }));
+  };
+  const editor = useTargets({
+    token, reload: reloadTargets, checkLatest: routing.checkLatest, report, editContext: detailId,
+    onMissing: (targetId) => {
+      invalidateTarget(targetId);
+      setRefresh((value) => value + 1);
+    },
+  });
   const { load: loadDetail } = detail;
   const lastSummary = useRef<{ id: string | null; stamp: string | null }>(null);
 
@@ -70,18 +93,26 @@ export function Messages({
     if (warning && updatedAt) reloadHealth();
   }, [warning, updatedAt, reloadHealth]);
 
+  // Keep the receipt on screen during a repair or retry, even if a refresh
+  // moves it off the current page or removes it from the failed filter.
+  const keepReceipt = () => {
+    if (detailId !== null) {
+      setView((previous) => previous.selectedId === null ? { ...previous, selectedId: detailId } : previous);
+    }
+  };
+  const editTarget = (targetId: string) => {
+    keepReceipt();
+    void editor.edit(targetId);
+  };
   const retry = useDeliveryRetry({
-    token, selection: retrySelection, setView, report,
-    beforeAttempt: () => {
-      // Keep an automatically selected detail visible if retry removes its row.
-      if (onlyFailed && detailId !== null) {
-        setView((previous) => previous.selectedId === null ? { ...previous, selectedId: detailId } : previous);
-      }
-    },
-    refresh: (requeued) => {
+    token, message: detail.value, selection: retrySelection, setView, report,
+    beforeAttempt: keepReceipt,
+    onMissing: invalidateTarget,
+    refresh: (queued) => {
       // Re-read the current page and selection, not the ones at button press.
+      if (queued.length) detail.markQueued(queued);
       setRefresh((value) => value + 1);
-      if (requeued) reloadHealth();
+      reloadHealth();
     },
   });
   const resetSelection = () => {
@@ -242,6 +273,13 @@ export function Messages({
         </Feedback>
       )}
       <SchedulerNotice health={health.health} />
+      {editor.notice && <Feedback tone={editor.notice.tone}>{editor.notice.text}</Feedback>}
+      {editor.listError && (
+        <Feedback tone="error" onRetry={editor.needsRefresh ? () => void editor.refresh() : undefined}>
+          {editor.listError}
+        </Feedback>
+      )}
+      <TargetEditor manager={editor} targets={targets} latestRules={routing.latestRules} />
       {retrySelection.length > 0 && (
         <div className="retry-selection" role="group" aria-label="Batch retry">
           <div className="retry-selection-count">
@@ -250,7 +288,7 @@ export function Messages({
             </span>
             {retry.atLimit && <span className="small muted">Batch limit reached.</span>}
           </div>
-          <button className="secondary" disabled={retry.busy} onClick={retry.retrySelected}>
+          <button className="secondary" disabled={retry.busy || editor.busy !== null} onClick={retry.retrySelected}>
             <Icon name="refresh" />
             {retry.batchPending ? "Queuing selected deliveries…" : "Retry selected deliveries"}
           </button>
@@ -281,7 +319,11 @@ export function Messages({
           </Feedback>
         </div>
       )}
-      {retry.error && <Feedback tone="error">{retry.error}</Feedback>}
+      {retry.error && (
+        <div tabIndex={-1} ref={retry.outcome}>
+          <Feedback tone="error">{retry.error}</Feedback>
+        </div>
+      )}
       {page.messages.length > 0 || detailId !== null ? (
         <div className={`inbox-layout${detailOpen ? " has-detail" : ""}`}>
           <section className="message-list" aria-label="Message history">
@@ -297,8 +339,10 @@ export function Messages({
               deliveryFocus={deliveryFocus?.messageId === detailId ? deliveryFocus : null}
               onBack={back}
               onReload={() => void loadDetail()}
+              onEditTarget={editTarget}
+              editBusy={editor.busy !== null || editor.needsRefresh}
               retrying={retry.retrying}
-              retryBusy={retry.busy}
+              retryBusy={retry.busy || editor.busy !== null}
               retryBatchFull={retry.atLimit}
               selectedRetries={retrySelection}
               onToggleRetry={retry.toggle}

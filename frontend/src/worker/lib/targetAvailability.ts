@@ -15,11 +15,48 @@ export function isSupportedKind(value: string): value is SupportedKind {
 }
 
 export function isEditableTarget(target: Target): target is EditableTarget {
-  return isSupportedKind(target.kind) && target.delivery_error === undefined;
+  return isSupportedKind(target.kind);
+}
+
+// An invalid saved destination can be repaired under its original ID, but
+// cannot be enabled or newly selected in a rule until the full save succeeds.
+export function isSupportedTarget(target: Target): boolean {
+  return isEditableTarget(target) && target.delivery_error === undefined;
 }
 
 export function canSelectTarget(target: Target): boolean {
-  return target.enabled && isEditableTarget(target);
+  return target.enabled && isSupportedTarget(target);
+}
+
+// Labels collapse whitespace. Keep the saved spelling and IDs untouched.
+export function renderedName(name: string) {
+  return name.trim().replace(/\s+/g, " ");
+}
+
+export function repeatedNames(names: readonly string[]) {
+  const seen = new Set<string>();
+  const repeated = new Set<string>();
+  for (const raw of names) {
+    const name = renderedName(raw);
+    if (seen.has(name)) repeated.add(name);
+    seen.add(name);
+  }
+  return repeated;
+}
+
+/** Distinguish same-named choices using only fields from the redacted target list. */
+export function targetHints(targets: readonly Target[]) {
+  const repeated = repeatedNames(targets.map(({ name }) => name));
+  const ambiguous = targets.filter(({ name }) => repeated.has(renderedName(name)));
+  const destination = ({ kind, config }: Target) =>
+    [kind, config.server_base_url, config.topic].filter(Boolean).join(" · ");
+  const sameDestination = repeatedNames(ambiguous.map(destination));
+  const hints = new Map<string, string>();
+  for (const target of ambiguous) {
+    const label = destination(target);
+    hints.set(target.id, sameDestination.has(renderedName(label)) ? `${label} · ${target.id}` : label);
+  }
+  return hints;
 }
 
 /**

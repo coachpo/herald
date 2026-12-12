@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import type { Message } from "../../lib/types";
+import { isSupportedKind, renderedName, repeatedNames } from "../lib/targetAvailability";
 import {
   countDeliveries,
   dateTime,
@@ -22,6 +23,8 @@ interface MessageDetailProps {
   readonly deliveryFocus: { readonly deliveryId: string } | null;
   readonly onBack: () => void;
   readonly onReload: () => void;
+  readonly onEditTarget: (targetId: string) => void;
+  readonly editBusy: boolean;
   readonly retrying: string | null;
   readonly retryBusy: boolean;
   readonly retryBatchFull: boolean;
@@ -39,6 +42,8 @@ export function MessageDetail({
   deliveryFocus,
   onBack,
   onReload,
+  onEditTarget,
+  editBusy,
   retrying,
   retryBusy,
   retryBatchFull,
@@ -83,6 +88,7 @@ export function MessageDetail({
   }
   const summary = deliverySummary(countDeliveries(message.deliveries));
   const selectedIds = new Set(selectedRetries.map(({ id }) => id));
+  const ambiguous = repeatedNames(message.deliveries.map(({ target_name }) => target_name));
   return (
     <section className="message-detail" aria-label="Message detail">
       {back}
@@ -175,7 +181,12 @@ export function MessageDetail({
           {message.deliveries.map((delivery) => (
             <article className="delivery" key={delivery.id}>
               <div className="section-heading">
-                <h4 id={`delivery-${delivery.id}`} tabIndex={-1}>{delivery.target_name}</h4>
+                <h4 id={`delivery-${delivery.id}`} tabIndex={-1}>
+                  {delivery.target_name}
+                  {delivery.target_id && ambiguous.has(renderedName(delivery.target_name)) && (
+                    <span className="identifier muted">{delivery.target_id}</span>
+                  )}
+                </h4>
                 <span className={`status ${delivery.status}`}>
                   <Icon
                     name={
@@ -211,6 +222,18 @@ export function MessageDetail({
               )}
               {delivery.status === "failed" && (delivery.target_id !== null ? (
                 <div className="delivery-actions">
+                  {isSupportedKind(delivery.kind) && (
+                    <button
+                      type="button"
+                      className="secondary"
+                      disabled={retryBusy && !editBusy}
+                      aria-disabled={editBusy || undefined}
+                      aria-describedby={`delivery-${delivery.id}`}
+                      onClick={() => !editBusy && delivery.target_id && onEditTarget(delivery.target_id)}
+                    >
+                      Edit target
+                    </button>
+                  )}
                   <button
                     id={`retry-${delivery.id}`}
                     className="secondary"
@@ -226,8 +249,10 @@ export function MessageDetail({
                       aria-describedby={`delivery-${delivery.id}`}
                       checked={selectedIds.has(delivery.id)}
                       disabled={retryBusy || (retryBatchFull && !selectedIds.has(delivery.id))}
-                      onChange={() => onToggleRetry({
+                      onChange={() => delivery.target_id !== null && onToggleRetry({
                         id: delivery.id,
+                        targetId: delivery.target_id,
+                        attempts: delivery.attempts,
                         messageId: message.id,
                         messageTitle: message.title || "Untitled message",
                         targetName: delivery.target_name,

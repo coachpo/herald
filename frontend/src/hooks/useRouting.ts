@@ -47,14 +47,17 @@ export function useRouting(token: string, report: (error: unknown) => void) {
     return () => controller.abort();
   }, [load]);
 
-  /** Re-read the server's rules without touching the draft; null if they can't be read. */
-  const checkLatest = useCallback(async (): Promise<RoutingRule[] | null> => {
+  /** null requires an unknown-impact warning; undefined cancels the caller's action. */
+  const checkLatest = useCallback(async (signal?: AbortSignal): Promise<RoutingRule[] | null | undefined> => {
     try {
-      const result = await getRouting(token);
+      const result = await getRouting(token, signal);
+      if (signal?.aborted) return;
       setLatestRules(result.rules);
       return result.rules;
     } catch (failure) {
+      if (signal?.aborted) return;
       report(failure);
+      if (failure instanceof ApiError && failure.status === 401) return;
       setLatestRules(null);
       return null;
     }

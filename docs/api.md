@@ -7,7 +7,7 @@ Use the [generated OpenAPI](openapi.yaml) for methods, paths, request fields and
 
 ## Access and errors
 
-A sender uses the ingest bearer token. The dashboard uses the management token even when sending. A successful session check does not create a cookie. A missing, short or shared token binding gives `503 auth_not_configured` without a challenge; an invalid client token gives `401 invalid_token` with a Bearer challenge. Do not clear the session for a server configuration error.
+A sender uses the ingest bearer token. The dashboard uses the management token even when sending. A successful session check does not create a cookie. Successful management reads use `Cache-Control: no-store`, including target and routing reads used to review a change. A missing, short or shared token binding gives `503 auth_not_configured` without a challenge; an invalid client token gives `401 invalid_token` with a Bearer challenge. Do not clear the session for a server configuration error.
 
 Health is public. HEAD follows GET, including authorization and response headers, but drops the body. An unknown API path returns JSON 404 rather than the dashboard; a method mismatch returns 405 with Allow. The [JSON reader](../worker/src/api.ts) applies the body limit while streaming and rejects fractional and exponent notation for integer fields in receipt and routing requests.
 

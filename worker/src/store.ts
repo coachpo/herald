@@ -223,21 +223,23 @@ export class Store {
     if (!state.key_matches) throw new ApiError("storage_unavailable", 503);
   }
 
-  async deleteTarget(id: string): Promise<void> {
-    const [remove, current] = await d1(() => this.db.batch<{ id: string } | { active: number; referenced: number }>([
+  async deleteTarget(id: string, revision?: number): Promise<void> {
+    const [remove, current] = await d1(() => this.db.batch<{ revision: number; active: number }>([
       this.db.prepare(`
-        DELETE FROM targets WHERE id = ?1 AND NOT ${activeDeliveries} AND NOT ${referenced}
-        RETURNING id
-      `).bind(id),
+        DELETE FROM targets WHERE id = ?1 AND (?2 IS NULL OR revision = ?2)
+          AND NOT ${activeDeliveries} AND NOT ${referenced}
+        RETURNING revision, 0 AS active
+      `).bind(id, revision ?? null),
       this.db.prepare(`
-        SELECT ${activeDeliveries} AS active, ${referenced} AS referenced
+        SELECT revision, ${activeDeliveries} AS active FROM targets WHERE id = ?1
       `).bind(id),
     ]));
     if (remove.results.length) return;
-    const state = current.results[0] as { active: number; referenced: number };
+    const state = current.results[0];
+    if (!state) throw new ApiError("target_not_found", 404);
+    if (revision !== undefined && state.revision !== revision) throw new ApiError("target_changed", 409);
     if (state.active) throw new ApiError("target_has_unfinished_deliveries", 409);
-    if (state.referenced) throw new ApiError("target_referenced_by_routing", 409);
-    throw new ApiError("target_not_found", 404);
+    throw new ApiError("target_referenced_by_routing", 409);
   }
 
   private async unsupportedLegacyTargets(selectedIds: string[], epoch: number): Promise<boolean> {

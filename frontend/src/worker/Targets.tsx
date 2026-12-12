@@ -1,20 +1,20 @@
-import { useEffect } from "react";
+import { useEffect, useMemo } from "react";
 import { Feedback } from "../components/Feedback";
 import { Icon } from "../components/Icon";
 import { Modal } from "../components/Modal";
-import { TargetForm } from "./components/TargetForm";
+import { TargetEditor } from "./components/TargetForm";
 import { RoutingRules } from "./components/RoutingRules";
 import { RoutingImpactDetails } from "./components/RoutingImpactDetails";
 import { useTargets } from "./hooks/useTargets";
 import type { RoutingManager } from "../hooks/useRouting";
-import { isEditableTarget, routingImpact, type TargetAvailability } from "./lib/targetAvailability";
+import { isEditableTarget, isSupportedTarget, routingImpact, targetHints } from "./lib/targetAvailability";
 import type { Target } from "../lib/types";
 
 export interface TargetsProps {
   readonly routing: RoutingManager;
   readonly token: string;
   readonly targets: readonly Target[];
-  readonly reload: () => Promise<Target[] | undefined>;
+  readonly reload: (signal?: AbortSignal) => Promise<Target[] | undefined>;
   readonly report: (error: unknown) => void;
   readonly loading?: boolean;
   readonly onRefresh?: () => void;
@@ -36,8 +36,10 @@ export function Targets({
   loading = false,
   onRefresh,
 }: TargetsProps) {
-  const manager = useTargets({ token, reload, report });
+  const manager = useTargets({ token, reload, report, checkLatest: routing.checkLatest });
   const locked = manager.busy !== null || manager.needsRefresh || loading;
+  const hints = useMemo(() => targetHints(targets), [targets]);
+  const targetLabel = ({ id, name }: Target) => hints.has(id) ? `${name} · ${hints.get(id)}` : name;
   const { sync } = manager;
   const { checkLatest } = routing;
   // Another session may have changed targets or rules since this tab loaded them.
@@ -45,15 +47,8 @@ export function Targets({
     void sync();
     void checkLatest();
   }, [sync, checkLatest]);
-  // New receipts use the server's current rules, not an unsaved draft.
-  const impactOf = (target: Target, next: TargetAvailability) =>
-    routingImpact(target, next, targets, routing.latestRules);
-  const editing = manager.editor?.target ?? null;
-  const editorBusy = manager.busy === "save" || manager.busy === "review";
-  const editImpact = (next: TargetAvailability) => editing ? impactOf(editing, next) : null;
-  const deleteImpact = manager.deleting && impactOf(manager.deleting, { enabled: false, is_default: false });
-  const disableImpact = manager.disabling &&
-    impactOf(manager.disabling, { enabled: false, is_default: manager.disabling.is_default });
+  const deleteImpact = manager.deleting &&
+    routingImpact(manager.deleting, { enabled: false, is_default: false }, targets, routing.latestRules);
 
   return (
     <main id="main-content" className="stack">
@@ -124,6 +119,8 @@ export function Targets({
         ) : (
           targets.map((target) => {
             const editable = isEditableTarget(target);
+            const supported = isSupportedTarget(target);
+            const label = targetLabel(target);
             return (
               <article className="target-row" key={target.id}>
                 <div className="target-identity">
@@ -136,7 +133,7 @@ export function Targets({
                     {String(
                       target.config.server_base_url ??
                         target.config.broker_host ??
-                        "",
+                        "Server URL hidden",
                     )}
                     {target.kind === "mqtt"
                       ? `:${target.config.broker_port ?? 1883}`
@@ -153,58 +150,51 @@ export function Targets({
                 </div>
                 <div className="target-routing">
                   <span
-                    className={`status ${!editable ? "failed" : target.enabled ? "sent" : "neutral"}`}
+                    className={`status ${!supported ? "failed" : target.enabled ? "sent" : "neutral"}`}
                   >
-                    {!editable ? "Unsupported target" : target.enabled ? "Enabled" : "Disabled"}
+                    {!supported ? "Unsupported target" : target.enabled ? "Enabled" : "Disabled"}
                   </span>
                   {target.is_default && <span className="tag">Default</span>}
                 </div>
                 <div className="target-actions">
                   {editable && (
-                    <>
-                      <button
-                        type="button"
-                        className="button ghost"
-                        // Disabling the focused button would drop keyboard focus
-                        // before the editor opens; edit() ignores repeat clicks.
-                        disabled={locked && manager.busy !== `edit:${target.id}`}
-                        aria-disabled={manager.busy === `edit:${target.id}` || undefined}
-                        onClick={() => {
-                          void checkLatest();
-                          void manager.edit(target);
-                        }}
-                        aria-label={manager.busy === `edit:${target.id}` ? `Opening ${target.name}` : `Edit ${target.name}`}
-                      >
-                        {manager.busy === `edit:${target.id}` ? "Opening…" : "Edit"}
-                      </button>
-                      <button
-                        type="button"
-                        className="button ghost"
-                        // Stays focusable while its own check or save runs.
-                        disabled={locked && manager.busy !== `toggle:${target.id}`}
-                        aria-disabled={manager.busy === `toggle:${target.id}` || undefined}
-                        onClick={() => void manager.toggle(target, async () => routingImpact(
-                          target,
-                          { enabled: false, is_default: target.is_default },
-                          targets,
-                          await checkLatest(),
-                        ))}
-                        aria-label={`${target.enabled ? "Disable" : "Enable"} ${target.name}`}
-                      >
-                        {manager.busy === `toggle:${target.id}`
-                          ? "Saving…"
-                          : target.enabled
-                            ? "Disable"
-                            : "Enable"}
-                      </button>
-                    </>
+                    <button
+                      type="button"
+                      className="button ghost"
+                      // Disabling the focused button would drop keyboard focus
+                      // before the editor opens; edit() ignores repeat clicks.
+                      disabled={locked && manager.busy !== `edit:${target.id}`}
+                      aria-disabled={manager.busy === `edit:${target.id}` || undefined}
+                      onClick={() => void manager.edit(target.id)}
+                      aria-label={manager.busy === `edit:${target.id}` ? `Opening ${label}` : `Edit ${label}`}
+                    >
+                      {manager.busy === `edit:${target.id}` ? "Opening…" : "Edit"}
+                    </button>
+                  )}
+                  {editable && (supported || target.enabled) && (
+                    <button
+                      type="button"
+                      className="button ghost"
+                      // Stays focusable while its own check or save runs.
+                      disabled={locked && manager.busy !== `toggle:${target.id}`}
+                      aria-disabled={manager.busy === `toggle:${target.id}` || undefined}
+                      onClick={() => void manager.toggle(target)}
+                      aria-label={`${target.enabled ? "Disable" : "Enable"} ${label}`}
+                    >
+                      {manager.busy === `toggle:${target.id}`
+                        ? "Saving…"
+                        : target.enabled
+                          ? "Disable"
+                          : "Enable"}
+                    </button>
                   )}
                   <button
                     type="button"
                     className="button ghost danger"
-                    disabled={locked}
-                    onClick={() => manager.confirmDelete(target)}
-                    aria-label={`Delete ${target.name}`}
+                    disabled={locked && manager.busy !== `delete:${target.id}`}
+                    aria-disabled={manager.busy === `delete:${target.id}` || undefined}
+                    onClick={() => void manager.confirmDelete(target)}
+                    aria-label={`Delete ${label}`}
                   >
                     Delete
                   </button>
@@ -223,27 +213,9 @@ export function Targets({
         already queued.
       </p>
 
-      <RoutingRules manager={routing} targets={targets} targetsLoading={loading} />
+      <RoutingRules manager={routing} targets={targets} targetsLoading={loading} hints={hints} />
 
-      {manager.editor && (
-        <Modal
-          title={manager.editor.target ? "Edit target" : "Add delivery target"}
-          onClose={manager.closeEditor}
-          busy={editorBusy}
-        >
-          <TargetForm
-            target={manager.editor.target}
-            busy={editorBusy}
-            error={manager.formError}
-            conflict={manager.editor.conflict}
-            onRefreshConflict={() => void manager.refreshEditorConflict()}
-            onAcceptLatestRevision={manager.acceptLatestRevision}
-            impact={editImpact}
-            onSubmit={(input, cleared) => manager.save(input, editImpact(input), cleared)}
-            onCancel={manager.closeEditor}
-          />
-        </Modal>
-      )}
+      <TargetEditor manager={manager} targets={targets} latestRules={routing.latestRules} />
 
       {manager.disabling && (
         <Modal
@@ -253,10 +225,10 @@ export function Targets({
         >
           <div className="stack">
             <p>
-              Disable <strong>{manager.disabling.name}</strong> for new
+              Disable <strong>{targetLabel(manager.disabling.target)}</strong> for new
               messages? Deliveries already queued are unchanged.
             </p>
-            {disableImpact && <RoutingImpactDetails impact={disableImpact} />}
+            <RoutingImpactDetails impact={manager.disabling.impact} />
             {manager.disableError && (
               <Feedback tone="error">{manager.disableError}</Feedback>
             )}
@@ -273,9 +245,9 @@ export function Targets({
                 type="button"
                 className="button danger"
                 disabled={manager.busy !== null}
-                onClick={() => manager.confirmDisable(disableImpact)}
+                onClick={manager.confirmDisable}
               >
-                {manager.busy === `toggle:${manager.disabling.id}`
+                {manager.busy === `toggle:${manager.disabling.target.id}`
                   ? "Disabling…"
                   : "Disable target"}
               </button>
@@ -292,7 +264,7 @@ export function Targets({
         >
           <div className="stack">
             <p>
-              Delete <strong>{manager.deleting.name}</strong>? This cannot be
+              Delete <strong>{targetLabel(manager.deleting)}</strong>? This cannot be
               undone.
             </p>
             <p className="muted">
@@ -324,7 +296,7 @@ export function Targets({
                 type="button"
                 className="button danger"
                 disabled={manager.busy === "delete"}
-                onClick={() => void manager.remove()}
+                onClick={() => void manager.remove(Boolean(deleteImpact?.lastDefault))}
               >
                 {manager.busy === "delete" ? "Deleting…" : "Delete target"}
               </button>

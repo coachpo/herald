@@ -377,6 +377,9 @@ test("disallowed legacy destinations do not reach DNS or establish provider conn
     ["bark", bark("https://[2606:4700:4700::1111]/")],
     ["bark", bark(`${base}:8443/`)],
     ["bark", bark(`http://${host}:8080/`)],
+    ["bark", bark(`${base}/%66ixture-device/additional`)],
+    ["bark", bark(`${base}/100%%2F%66ixture-device`)],
+    ["ntfy", { server_base_url: `${base}/%69nbox`, topic: "inbox" }],
   ]) {
     assert.deepEqual(await f.send(kind, config), failure("unsupported_target"));
   }

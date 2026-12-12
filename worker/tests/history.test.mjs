@@ -134,7 +134,7 @@ function message(db, id, time = stamp, title = 'History fixture', body = 'Detail
   `).bind(id, time, title, body);
 }
 
-test('all four management reads require the admin token and settings expose only policy', { timeout }, async (t) => {
+test('management reads require the admin token, bypass caches and expose only public settings', { timeout }, async (t) => {
   const { db, get, ingest, wrong } = await fixture(t);
   const path = '/api/messages';
   const session = await get('/api/session');
@@ -151,11 +151,11 @@ test('all four management reads require the admin token and settings expose only
   await message(db, uuid(1)).run();
   const detail = `${path}/${uuid(1)}`;
   const failed = `${path}?delivery_status=failed`;
-  for (const result of [session, settings, empty, await get(detail), await get(failed)]) {
+  for (const result of [session, settings, empty, await get(detail), await get(failed), await get('/api/targets'), await get('/api/routing')]) {
     assert.equal(result.status, 200);
     assert.equal(result.headers.get('cache-control'), 'no-store');
   }
-  for (const route of ['/api/session', '/api/settings', path, detail, failed]) {
+  for (const route of ['/api/session', '/api/settings', path, detail, failed, '/api/targets', '/api/routing']) {
     for (const badToken of [ingest, wrong, '']) {
       const result = await get(route, badToken);
       assert.equal(result.status, 401);
@@ -215,6 +215,20 @@ test('history summaries are bounded and the cursor splits equal receipt timestam
     assert.deepEqual(result.data, { detail: 'invalid_cursor' });
   }
   t.diagnostic('5 distinct rows over 3 pages sharing a receipt timestamp; Unicode previews are 200 characters.');
+});
+
+test('previews keep text after embedded NULs without splitting Unicode characters', { timeout }, async (t) => {
+  const { db, get } = await fixture(t);
+  const title = '\u0000Important alert';
+  const body = '🙂'.repeat(198) + '\u0000界' + '🦀'.repeat(1000);
+  await message(db, uuid(1), stamp, title, body).run();
+  const page = await get('/api/messages');
+  assert.equal(page.status, 200);
+  const [preview] = page.data.messages;
+  assert.equal(preview.title_preview, title);
+  assert.equal(preview.body_preview, '🙂'.repeat(198) + '\u0000界');
+  const detail = await get(`/api/messages/${preview.id}`);
+  assert.equal(detail.data.body, body);
 });
 
 test('failed history pages matching receipts and reflects the current delivery state', { timeout }, async (t) => {

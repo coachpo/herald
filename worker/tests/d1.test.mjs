@@ -66,7 +66,7 @@ function simulatedDns(request) {
   });
 }
 
-async function fixture(t, { alternateKey, outbound = simulatedDns, tokens = [adminToken, ingestToken] } = {}) {
+async function fixture(t, { alternateKey, outbound = simulatedDns, tokens = [adminToken, ingestToken], beforeMigration } = {}) {
   let gate;
   const databaseId = randomUUID();
   const worker = (name, key) => ({
@@ -121,6 +121,7 @@ async function fixture(t, { alternateKey, outbound = simulatedDns, tokens = [adm
   assert.equal(base.hostname, '127.0.0.1');
   const db = await mf.getD1Database('DB');
   for (const file of (await readdir(migrations)).filter((name) => name.endsWith('.sql')).sort()) {
+    if (file === beforeMigration) break;
     const sql = await readFile(new URL(file, migrations), 'utf8');
     await db.batch([db.prepare(sql)]);
   }
@@ -309,6 +310,7 @@ test('cross-API simultaneous contenders share a receipt and replay survives rule
     request('POST', messages, input, ingestToken),
   ]);
   assert.deepEqual(wrong, [rejected(401, 'invalid_token'), rejected(401, 'invalid_token')]);
+  assert.deepEqual(await request('POST', messages, { ...input, target_ids: [] }), rejected(400, 'no_targets'));
   assert.deepEqual(await totals(), zeroRows);
 
   const replayGate = pauseReceipts(8);
@@ -345,6 +347,11 @@ test('cross-API simultaneous contenders share a receipt and replay survives rule
   const written = await receipt(db, 'different-content');
   assertReceipt(written, conflicted[winner], decision('explicit', null), [a, b]);
   assert.equal(written.rows[0].body, different[winner].body);
+  const equivalent = { ...different[winner], target_ids: different[1 - winner].target_ids };
+  assert.deepEqual(await request('POST', winner === 0 ? messages : ingest, equivalent), {
+    status: 200, payload: { message_id: conflicted[winner].payload.message_id, duplicate: true },
+  });
+  assert.deepEqual(await request('POST', ingest, { ...equivalent, target_ids: [a.id] }), rejected(409, 'idempotency_conflict'));
   const counts = await totals();
   assert.deepEqual(counts, expectedTotals(2, 4));
 
@@ -538,6 +545,119 @@ test('target management encrypts credentials and enforces references and DNS pol
   ]);
 });
 
+test('copied publish paths reject encoded topics and device keys without storing or echoing them', { timeout }, async (t) => {
+  const { request } = await fixture(t);
+  const deviceKey = randomBytes(16).toString('hex');
+  const encoded = '%' + deviceKey.charCodeAt(0).toString(16) + deviceKey.slice(1);
+  const inbox = ntfy('inbox');
+  const bark = { name: 'bark', kind: 'bark', config: { server_base_url: 'https://public.example', device_key: deviceKey } };
+  const created = await createTarget(request, bark);
+  const path = `${targets}/${created.id}`;
+  const invalid = await Promise.all([
+    request('POST', targets, { ...inbox, config: { ...inbox.config, server_base_url: 'https://public.example/prefix/%61lert%73/' } }),
+    request('PUT', path, {
+      ...bark, revision: created.revision, config: { ...bark.config, server_base_url: `https://public.example/${encoded}/extra` },
+    }),
+    request('POST', targets, { ...bark, config: { ...bark.config, server_base_url: `https://public.example/${deviceKey}/../safe` } }),
+    request('POST', targets, { ...bark, config: { ...bark.config, server_base_url: `https://public.example/${deviceKey} /` } }),
+    request('POST', targets, { ...inbox, config: { ...inbox.config, server_base_url: 'https://public.example/alerts /' } }),
+    request('POST', targets, { ...bark, config: { ...bark.config, server_base_url: `https://public.example/prefix%2F${deviceKey}` } }),
+    request('POST', targets, { ...inbox, config: { ...inbox.config, server_base_url: 'https://public.example/prefix%2Falerts%2F' } }),
+    request('POST', targets, { ...bark, config: { ...bark.config, server_base_url: `https://public.example/100%%2F${encoded}` } }),
+    request('POST', targets, { ...bark, config: {
+      server_base_url: `https://public.example/device ${deviceKey}`, device_key: `device%20${deviceKey}`,
+    } }),
+  ]);
+  assert.deepEqual(invalid.map(({ status, payload }) => [status, payload.errors]), [
+    [422, [{ field: 'config.server_base_url', code: 'contains_topic' }]],
+    [422, [{ field: 'config.server_base_url', code: 'contains_device_key' }]],
+    [422, [{ field: 'config.server_base_url', code: 'contains_device_key' }]],
+    [422, [{ field: 'config.server_base_url', code: 'contains_device_key' }]],
+    [422, [{ field: 'config.server_base_url', code: 'contains_topic' }]],
+    [422, [{ field: 'config.server_base_url', code: 'contains_device_key' }]],
+    [422, [{ field: 'config.server_base_url', code: 'contains_topic' }]],
+    [422, [{ field: 'config.server_base_url', code: 'contains_device_key' }]],
+    [422, [{ field: 'config.server_base_url', code: 'contains_device_key' }]],
+  ]);
+  assert.ok(!JSON.stringify(invalid).includes(deviceKey) && !JSON.stringify(invalid).includes(encoded));
+  assert.deepEqual((await request('GET', targets)).payload, { targets: [created] });
+  const replacementKey = randomBytes(16).toString('hex');
+  const replace = (server_base_url) => request('PUT', path, {
+    ...bark, revision: created.revision, config: { server_base_url, device_key: replacementKey },
+  });
+  for (const segment of [deviceKey, encoded]) {
+    const result = await replace(`https://public.example/${segment}`);
+    assert.equal(result.status, 422, 'a new address must not expose the previously stored device key');
+    assert.deepEqual(result, targetValidation('config.server_base_url', 'contains_device_key'));
+  }
+  assert.deepEqual((await request('GET', targets)).payload, { targets: [created] });
+  const moved = await replace('https://ipv4-only.example/new');
+  assert.equal(moved.status, 200);
+  assert.deepEqual(moved.payload.config, { server_base_url: 'https://ipv4-only.example/new' });
+  assert.equal(moved.payload.revision, 1);
+  const server_base_url = 'https://public.example/%61lerts/other%20path';
+  const valid = await createTarget(request, { ...inbox, config: { ...inbox.config, server_base_url } });
+  assert.equal(valid.config.server_base_url, server_base_url);
+});
+
+test('existing copied addresses are rechecked without rewriting accepted receipts or credentials', { timeout }, async (t) => {
+  const migration = '0006_revalidate_publish_paths.sql';
+  const { db, request, totals } = await fixture(t, { beforeMigration: migration });
+  const valid = await createTarget(request, ntfy('valid', true));
+  const old = await createTarget(request, ntfy('old', true));
+  const original = { body: 'before', idempotency_key: 'original' };
+  const accepted = await request('POST', ingest, original);
+  assert.equal(accepted.status, 201);
+  const before = await receipt(db, original.idempotency_key);
+  const deviceKey = randomBytes(16).toString('hex');
+  const url = `https://public.example/%${deviceKey.charCodeAt(0).toString(16)}${deviceKey.slice(1)}`;
+  const barkCipher = await encryptConfig({ server_base_url: url, device_key: deviceKey }, encryptionKey);
+  const ntfyCipher = await encryptConfig({ server_base_url: 'https://public.example/%61lerts', topic: 'alerts' }, encryptionKey);
+  await db.batch([
+    db.prepare("UPDATE targets SET config_encrypted = ? WHERE id = ?").bind(ntfyCipher, old.id),
+    db.prepare(`INSERT INTO targets (id, name, kind, config_encrypted, is_default, enabled, egress_policy)
+      VALUES ('old-bark', 'Bark', 'bark', ?, 0, 0, 1)`).bind(barkCipher),
+  ]);
+  await db.batch([db.prepare(await readFile(new URL(migration, migrations), 'utf8'))]);
+  const list = (await request('GET', targets)).payload.targets;
+  assert.ok(!JSON.stringify(list).includes(url), 'a saved Bark key must not be returned inside its URL');
+  assert.deepEqual(list.filter(({ delivery_error }) => delivery_error === 'unsupported_target').map(({ id }) => id),
+    ['old-bark', old.id]);
+  assert.deepEqual(await request('POST', messages, original), {
+    status: 200, payload: { message_id: accepted.payload.message_id, duplicate: true },
+  });
+  assert.deepEqual(await request('POST', ingest, { body: 'reject whole fallback' }), rejected(400, 'target_unavailable'));
+  assert.deepEqual(await request('POST', messages, { body: 'reject explicit', target_ids: [old.id] }), rejected(400, 'target_unavailable'));
+  assert.deepEqual(await totals(), expectedTotals(1, 2));
+  assert.deepEqual(await receipt(db, original.idempotency_key), before);
+  assert.equal((await request('PATCH', `${targets}/old-bark`, { enabled: true, revision: 0 })).status, 422);
+  assert.ok((await db.prepare("SELECT config_encrypted FROM targets WHERE id = 'old-bark'").first('config_encrypted')) === barkCipher);
+  const replaceBark = (server_base_url) => request('PUT', `${targets}/old-bark`, {
+    name: 'Bark', kind: 'bark', enabled: false, revision: 0,
+    config: { server_base_url, device_key: randomBytes(16).toString('hex') },
+  });
+  const rotated = await replaceBark(url);
+  assert.equal(rotated.status, 422, 'rotating a key must not expose the old credential in the saved address');
+  assert.ok(!JSON.stringify(rotated).includes(url));
+  assert.ok(!JSON.stringify(await request('GET', targets)).includes(url));
+  const fixed = await replaceBark('https://public.example');
+  assert.equal(fixed.status, 200);
+  assert.equal(fixed.payload.id, 'old-bark');
+  assert.deepEqual(fixed.payload.config, { server_base_url: 'https://public.example' });
+  assert.equal((await request('POST', messages, { body: 'valid only', target_ids: [valid.id] })).status, 201);
+  const replacement = ntfy('repaired', true);
+  const path = `${targets}/${old.id}`;
+  assert.deepEqual(await request('PUT', path, { ...replacement, revision: old.revision }), targetValidation('config.access_token', 'missing'));
+  const repaired = await request('PUT', path, {
+    ...replacement, revision: old.revision, config: { ...replacement.config, access_token: '' },
+  });
+  assert.equal(repaired.status, 200);
+  assert.equal(repaired.payload.id, old.id);
+  const fresh = await request('POST', ingest, { body: 'after', idempotency_key: 'after' });
+  assertReceipt(await receipt(db, 'after'), fresh, decision('defaults', 0), [valid, repaired.payload]);
+  assert.deepEqual(await receipt(db, original.idempotency_key), before);
+});
+
 test('availability edits disable without DNS and validate the saved destination before enabling', { timeout }, async (t) => {
   let dnsFailure = false;
   let dnsLookups = 0;
@@ -655,6 +775,25 @@ test('availability and full edits reject stale writes during DNS validation', { 
   );
   assert.deepEqual(removedEnable, rejected(404, 'target_not_found'));
   assert.deepEqual((await request('GET', targets)).payload, { targets: [] });
+});
+
+test('a conditional delete only removes the target revision that was reviewed', { timeout }, async (t) => {
+  const { request } = await fixture(t);
+  const initial = await createTarget(request, ntfy('original'));
+  const path = `${targets}/${initial.id}`;
+  const changed = await request('PUT', path, { ...ntfy('renamed'), revision: initial.revision });
+  assert.equal(changed.status, 200);
+  const remove = (revision) => request('DELETE', `${path}?revision=${revision}`);
+  assert.deepEqual(await remove(initial.revision), rejected(409, 'target_changed'));
+  for (const invalid of ['', '-1', '1.0', '1e0', '1&revision=1', '9007199254740992']) {
+    assert.deepEqual(await remove(invalid), rejected(400, 'invalid_target_revision'));
+  }
+  assert.deepEqual((await request('GET', targets)).payload, { targets: [changed.payload] });
+  assert.equal((await request('PUT', routing, { revision: 0, rules: [rule('disabled', [initial.id], false)] })).status, 200);
+  assert.deepEqual(await remove(1), rejected(409, 'target_referenced_by_routing'));
+  assert.equal((await request('PUT', routing, { revision: 1, rules: [] })).status, 200);
+  assert.deepEqual(await remove(1), { status: 204, payload: null });
+  assert.deepEqual(await remove(1), rejected(404, 'target_not_found'));
 });
 
 test('unsupported legacy targets remain visible but cannot receive new deliveries', { timeout }, async (t) => {
@@ -900,6 +1039,9 @@ test('an ntfy update keeps an omitted token only at the same address and accepts
   assert.ok((await saved()).access_token === token);
   assert.equal((await update(0, {})).status, 200);
   assert.ok((await saved()).access_token === token, 'omitting the token at the same address keeps it');
+  assert.deepEqual(await update(1, { access_token: null }), targetValidation('config.access_token', 'string_type'));
+  assert.deepEqual(await update(1, { access_token: ' \t ' }), targetValidation('config.access_token', 'string_too_short'));
+  assert.ok((await saved()).access_token === token, 'invalid input cannot silently remove a saved token');
   const newAddress = { server_base_url: 'https://ipv4-only.example/prefix' };
   assert.deepEqual(await update(1, newAddress), targetValidation('config.access_token', 'missing'));
   assert.deepEqual(await update(1, { ...newAddress, access_token: null }), targetValidation('config.access_token', 'string_type'));

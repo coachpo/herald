@@ -74,11 +74,11 @@ export function useSession() {
   );
 
   /** Refresh the shared list and return this response's targets, even if a newer refresh wins. */
-  const reloadTargets = useCallback(async (): Promise<Target[] | undefined> => {
+  const reloadTargets = useCallback(async (signal?: AbortSignal): Promise<Target[] | undefined> => {
     if (!isCurrent()) return undefined;
     const sequence = ++targetsSequence.current;
-    const result = await api<{ targets: Target[] }>(token, "/targets");
-    if (!isCurrent()) return undefined;
+    const result = await api<{ targets: Target[] }>(token, "/targets", { signal });
+    if (signal?.aborted || !isCurrent()) return undefined;
     applyTargets(sequence, result.targets);
     return result.targets;
   }, [token, isCurrent, applyTargets]);

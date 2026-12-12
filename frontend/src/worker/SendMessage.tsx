@@ -1,6 +1,7 @@
-import { useEffect, type Dispatch, type SetStateAction } from "react";
+import { useEffect, useMemo, useRef, type Dispatch, type SetStateAction } from "react";
 import type { Target } from "../lib/types";
 import { useComposer, type ComposerState } from "./hooks/useComposer";
+import { targetHints } from "./lib/targetAvailability";
 import { Feedback } from "../components/Feedback";
 import { Icon } from "../components/Icon";
 
@@ -28,6 +29,8 @@ export function SendMessage({
   loading,
 }: SendMessageProps) {
   const form = useComposer(token, targets, onStored, report, draft, setDraft);
+  const message = useRef<HTMLTextAreaElement>(null);
+  const hints = useMemo(() => targetHints(targets), [targets]);
   // Offer the targets that exist now; another session may have changed them.
   useEffect(() => {
     reloadTargets().catch(report);
@@ -47,6 +50,27 @@ export function SendMessage({
               {form.error}
             </Feedback>
           )}
+          {form.recovering && !form.busy && !form.error && (
+            <Feedback tone="error">
+              Storage wasn’t confirmed. Submit this draft unchanged to retry without queuing a duplicate.
+            </Feedback>
+          )}
+          {form.restore && (
+            <Feedback tone="warning">
+              <p>The previous send wasn’t confirmed. Submitting these edits will send a new message. Restoring replaces your edits.</p>
+              <button
+                type="button"
+                className="ghost"
+                disabled={loading}
+                onClick={() => {
+                  form.restore?.();
+                  message.current?.focus();
+                }}
+              >
+                Restore unconfirmed draft
+              </button>
+            </Feedback>
+          )}
           <form
             onSubmit={(event) => void form.submit(event)}
             aria-busy={form.busy}
@@ -63,6 +87,7 @@ export function SendMessage({
                 Message{" "}
                 <span className="field-help">Required · plain text</span>
                 <textarea
+                  ref={message}
                   value={form.body}
                   onChange={(event) => form.setBody(event.target.value)}
                   rows={7}
@@ -127,7 +152,7 @@ export function SendMessage({
                         <span>
                           <strong>{target.name}</strong>
                           <span className="small muted">
-                            {target.kind}
+                            {hints.get(target.id) ?? target.kind}
                             {target.is_default ? " · Default" : ""}
                           </span>
                         </span>
@@ -146,7 +171,7 @@ export function SendMessage({
                         />
                         <span>
                           <strong>{targets.find((target) => target.id === id)?.name ?? id}</strong>
-                          <span className="small muted">Unavailable</span>
+                          <span className="small muted">Unavailable{hints.has(id) && ` · ${hints.get(id)}`}</span>
                         </span>
                       </label>
                     ))}

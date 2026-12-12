@@ -22,7 +22,7 @@ function stringField(config: Record<string, unknown>, field: string, optional?: 
 function stringField(config: Record<string, unknown>, field: string, optional = false): string | undefined {
   const value = config[field];
   if (value === undefined && !optional) configError(`config.${field}`, "missing");
-  if (value == null && optional) return undefined;
+  if (value === undefined && optional) return undefined;
   if (typeof value !== "string") configError(`config.${field}`, "string_type");
   const text = value.trim();
   if (!optional && !text && field !== "server_base_url") configError(`config.${field}`, "string_too_short");
@@ -150,10 +150,47 @@ function publishUrl(kind: Exclude<TargetKind, "mqtt">, base: URL): URL {
   return base;
 }
 
+function decodedSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    // URL also allows literal percent signs that aren't a valid escape.
+    return segment;
+  }
+}
+
+function containsDeviceKey(address: unknown, key: unknown): boolean {
+  if (typeof address !== "string" || typeof key !== "string" || !key) return false;
+  // Match the exact representation used by Fetch as well as the saved text.
+  if (URL.parse(address)?.pathname.split("/").includes(key)) return true;
+  // The unnormalized address is stored and shown in the dashboard. Even a
+  // segment that URL removes before publishing (e.g. key/..) can expose a key.
+  return address.split("/").slice(3).some((segment) =>
+    segment === key || decodedSegment(segment) === key ||
+    // A literal percent in a neighbouring component must not prevent
+    // decoding the key on the other side of an escaped slash.
+    segment.split(/%2f/i).some((part) => decodedSegment(part).trim() === key));
+}
+
+// A copied device or topic URL can answer 2xx at the wrong publish endpoint.
+// Compare path components, but never decode or rewrite the outbound URL.
+function copiedPathError(kind: TargetKind, config: TargetConfig, url: URL, previousKey?: TargetConfig[string]) {
+  // A new server field can contain the old device link even if the old
+  // server field was clean. Neither key may become part of a public URL.
+  if ((kind === "bark" && containsDeviceKey(config.server_base_url, config.device_key)) ||
+      containsDeviceKey(config.server_base_url, previousKey)) return "contains_device_key";
+  if (kind === "ntfy") {
+    const last = url.pathname.split(/\/|%2f/i).filter(Boolean).at(-1);
+    if (last && decodedSegment(last) === config.topic) return "contains_topic";
+  }
+  return null;
+}
+
 export function targetPublishUrl(kind: TargetKind, config: TargetConfig): URL | null {
   if (kind === "mqtt" || typeof config.server_base_url !== "string") return null;
   const result = parseTargetUrl(config.server_base_url);
-  return "url" in result ? publishUrl(kind, result.url) : null;
+  if ("error" in result || copiedPathError(kind, config, result.url)) return null;
+  return publishUrl(kind, result.url);
 }
 
 export function targetConfigSupported(kind: TargetKind, config: TargetConfig): boolean {
@@ -165,36 +202,29 @@ export async function normalizeTargetConfig(
 ): Promise<TargetConfig> {
   if (kind === "mqtt") throw new ApiError("unsupported_target", 422);
   if (Object.keys(config).some((field) => !allowedFields[kind].includes(field))) configError("config", "extra_forbidden");
-  const baseUrl = stringField(config, "server_base_url");
-  const resolved = parseTargetUrl(baseUrl);
+  // Validate the exact base string dispatch will parse. Removing the final
+  // slash can expose a trailing space that URL would otherwise percent-encode.
+  const savedBaseUrl = stringField(config, "server_base_url").replace(/\/+$/, "");
+  const resolved = parseTargetUrl(savedBaseUrl);
   if ("error" in resolved) {
     if (resolved.error === "unsupported_target") throw new ApiError("unsupported_target", 422);
     configError("config.server_base_url", "value_error");
   }
-  const savedBaseUrl = baseUrl.replace(/\/+$/, "");
   const result: TargetConfig = { server_base_url: savedBaseUrl };
   const retargeted = previous !== undefined &&
     targetPublishUrl(previous.kind, previous.config)?.href !== publishUrl(kind, new URL(savedBaseUrl)).href;
   // Reuse a stored credential only for the same provider kind and publish endpoint.
   const input = previous?.kind === kind && !retargeted ? mergeTargetSecrets(config, previous.config) : config;
-  // Bark and ntfy also accept a device key or topic in the URL path. A copied
-  // topic or device URL therefore reaches a different publish endpoint, which
-  // answers 2xx while showing the wrong text, so reject it before saving.
-  const segments = resolved.url.pathname.split("/").filter(Boolean);
   if (kind === "bark") {
     result.device_key = stringField(input, "device_key");
-    if (segments.includes(result.device_key)) configError("config.server_base_url", "contains_device_key");
   } else if (kind === "ntfy") {
     const topic = stringField(config, "topic");
-    if (retargeted && input.access_token == null) {
-      configError("config.access_token", input.access_token === undefined ? "missing" : "string_type");
-    }
     const token = stringField(input, "access_token", true);
-    if (retargeted && token === "" && input.access_token !== "") configError("config.access_token", "string_too_short");
+    if (retargeted && token === undefined) configError("config.access_token", "missing");
+    if (token === "" && input.access_token !== "") configError("config.access_token", "string_too_short");
     if (!/^[A-Za-z0-9_-]+$/.test(topic)) configError("config.topic", "value_error");
     if (topic.length > ntfyTopicMaxLength) configError("config.topic", "string_too_long");
     if (token && /[\r\n]/.test(token)) configError("config.access_token", "value_error");
-    if (segments.at(-1) === topic) configError("config.server_base_url", "contains_topic");
     result.topic = topic;
     if (token !== undefined) result.access_token = token;
   } else {
@@ -202,6 +232,9 @@ export async function normalizeTargetConfig(
     if (/[\r\n]/.test(token)) configError("config.app_token", "value_error");
     result.app_token = token;
   }
+  const previousKey = previous?.kind === "bark" ? previous.config.device_key : undefined;
+  const pathError = copiedPathError(kind, result, resolved.url, previousKey);
+  if (pathError) configError("config.server_base_url", pathError);
   try {
     await assertPublicHost(resolved.url.hostname, AbortSignal.timeout(5_000));
   } catch {
@@ -220,6 +253,7 @@ function mergeTargetSecrets(config: Record<string, unknown>, previous: TargetCon
 
 export function redactTargetConfig(config: TargetConfig): TargetConfig {
   const result = { ...config };
+  if (containsDeviceKey(config.server_base_url, config.device_key)) delete result.server_base_url;
   for (const field of secretFields) delete result[field];
   return result;
 }

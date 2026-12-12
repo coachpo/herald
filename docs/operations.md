@@ -30,6 +30,8 @@ Use the [health response](api/health.md) to distinguish a database failure from 
 
 A [routing conflict](api/routing.md) requires reconciling the latest rules. Check accepted jobs before editing their destination: their next attempt reads the target's current configuration. Fix the destination before [requeueing failures](api/deliveries.md#manual-retry).
 
+[Migration 0006](../worker/migrations/0006_revalidate_publish_paths.sql) invalidates cached path checks on existing Bark and ntfy targets. Review `GET /api/targets` for `unsupported_target` before relying on rules or defaults that use them. [Repair the original target](api/targets.md) rather than deleting it if a failed delivery still needs a retry. The migration does not rewrite encrypted configurations, receipt decisions or delivery history.
+
 To retire a target, disable it for new receipts and remove all rule references, including disabled ones. Resolve active work before deletion. Terminal failures remain visible but cannot be requeued once the target is gone. Manual cleanup removes the message, decision and jobs only if every delivery was sent and the **latest** completion predates the [retention window](../worker/src/delivery-policy.ts).
 
 ## Hosted changes
