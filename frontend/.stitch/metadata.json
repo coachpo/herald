@@ -119,6 +119,5 @@
       "canvasPosition": null
     }
   },
-  "retrieval": "get_screen + download_file (fetch-stitch.sh returned HTTP 401; current MCP requires authenticated download_file)",
   "canvasPositionNote": "Stitch get_project did not return canvas positions; none inferred."
 }

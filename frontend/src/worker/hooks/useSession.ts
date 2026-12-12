@@ -3,7 +3,6 @@ import { api, ApiError, errorText } from "../../lib/api";
 import type { Settings, Target } from "../../lib/types";
 
 const TOKEN_KEY = "herald_admin_token";
-// The Worker answers a wrong token and unusable token settings with the same 401.
 const rejectedToken =
   "That management token wasn’t accepted. Enter the Worker’s HERALD_ADMIN_TOKEN value. If it is correct, check that HERALD_ADMIN_TOKEN and HERALD_INGEST_TOKEN are different and at least 32 characters each; otherwise the Worker rejects both.";
 

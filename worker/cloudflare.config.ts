@@ -2,7 +2,7 @@ import { bindings, defineConfig, triggers, type InferEnv } from "cf/config";
 import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 
 const env = {
-  // Synthetic ID only. No Cloudflare D1 database is provisioned for this Worker.
+  // Synthetic ID only.
   DB: bindings.d1({ id: "00000000-0000-4000-8000-000000000001" }),
   HERALD_ADMIN_TOKEN: bindings.secret(),
   HERALD_INGEST_TOKEN: bindings.secret(),

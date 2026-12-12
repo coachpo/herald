@@ -40,7 +40,7 @@ export interface TargetFormProps {
   readonly onAcceptLatestRevision: () => void;
   /** What saving this availability would break in the saved routing. */
   readonly impact: (next: TargetAvailability) => RoutingImpact | null;
-  /** `cleared` names saved secrets to remove; other blank secrets keep their saved values. */
+  /** `cleared` names saved secrets to remove. */
   readonly onSubmit: (input: TargetInput, cleared: readonly string[]) => Promise<void>;
   readonly onCancel: () => void;
 }
@@ -74,7 +74,6 @@ export function TargetForm({
           is_default: false,
         },
   );
-  // Blank secrets mean "keep"; the optional ntfy token needs an explicit removal.
   const [clearAccessToken, setClearAccessToken] = useState(false);
   const impact = impactOf({ enabled: draft.enabled, is_default: draft.is_default });
   const address = publishAddress(draft.kind, String(draft.config.server_base_url ?? "").trim().replace(/\/+$/, ""));
