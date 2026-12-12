@@ -226,13 +226,17 @@ test('failed history pages matching receipts and reflects the current delivery s
     message(db, uuid(4), stamp + 1),
     message(db, uuid(5), stamp + 2),
     db.prepare(`
-      INSERT INTO deliveries (id, message_id, target_name, kind, status, available_at, created_at, updated_at)
-      VALUES ('older-failed', ?1, 'One', 'ntfy', 'failed', ?5, ?5, ?5),
-             ('first-failed', ?2, 'Two', 'ntfy', 'failed', ?5, ?5, ?5),
-             ('second-failed', ?2, 'Three', 'ntfy', 'failed', ?5, ?5, ?5),
-             ('also-delivered', ?2, 'Four', 'ntfy', 'sent', ?5, ?5, ?5),
-             ('auto-retry', ?3, 'Five', 'ntfy', 'retry', ?5, ?5, ?5),
-             ('newest-delivered', ?4, 'Six', 'ntfy', 'sent', ?5, ?5, ?5)
+      INSERT INTO targets (id, name, kind, config_encrypted, is_default, enabled)
+      VALUES ('first', 'First', 'ntfy', 'unused', 0, 1), ('second', 'Second', 'ntfy', 'unused', 0, 1)
+    `),
+    db.prepare(`
+      INSERT INTO deliveries (id, message_id, target_id, target_name, kind, status, available_at, created_at, updated_at)
+      VALUES ('older-failed', ?1, 'first', 'One', 'ntfy', 'failed', ?5, ?5, ?5),
+             ('first-failed', ?2, 'first', 'Two', 'ntfy', 'failed', ?5, ?5, ?5),
+             ('second-failed', ?2, 'second', 'Three', 'ntfy', 'failed', ?5, ?5, ?5),
+             ('also-delivered', ?2, NULL, 'Four', 'ntfy', 'sent', ?5, ?5, ?5),
+             ('auto-retry', ?3, 'first', 'Five', 'ntfy', 'retry', ?5, ?5, ?5),
+             ('newest-delivered', ?4, NULL, 'Six', 'ntfy', 'sent', ?5, ?5, ?5)
     `).bind(uuid(1), uuid(3), uuid(4), uuid(5), stamp),
   ]);
   const history = '/api/messages?limit=1';

@@ -49,6 +49,7 @@ export function Targets({
   const impactOf = (target: Target, next: TargetAvailability) =>
     routingImpact(target, next, targets, routing.latestRules);
   const editing = manager.editor?.target ?? null;
+  const editorBusy = manager.busy === "save" || manager.busy === "review";
   const editImpact = (next: TargetAvailability) => editing ? impactOf(editing, next) : null;
   const deleteImpact = manager.deleting && impactOf(manager.deleting, { enabled: false, is_default: false });
   const disableImpact = manager.disabling &&
@@ -228,12 +229,15 @@ export function Targets({
         <Modal
           title={manager.editor.target ? "Edit target" : "Add delivery target"}
           onClose={manager.closeEditor}
-          busy={manager.busy === "save"}
+          busy={editorBusy}
         >
           <TargetForm
             target={manager.editor.target}
-            busy={manager.busy === "save"}
+            busy={editorBusy}
             error={manager.formError}
+            conflict={manager.editor.conflict}
+            onRefreshConflict={() => void manager.refreshEditorConflict()}
+            onAcceptLatestRevision={manager.acceptLatestRevision}
             impact={editImpact}
             onSubmit={(input, cleared) => manager.save(input, editImpact(input), cleared)}
             onCancel={manager.closeEditor}
@@ -293,8 +297,9 @@ export function Targets({
             </p>
             <p className="muted">
               Remove this target from every routing rule, including disabled
-              rules, and save the rules first. Targets with unfinished or failed
-              deliveries cannot be deleted. Successful delivery history is kept.
+              rules, and save the rules first. Targets with queued, sending, or
+              retrying deliveries cannot be deleted yet. Delivery history is kept,
+              but failed deliveries can no longer be retried after deletion.
             </p>
             {deleteImpact?.lastDefault && (
               <Feedback tone="warning">

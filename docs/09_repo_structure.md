@@ -15,7 +15,7 @@
 
 ## Development principles
 
-Keep routing pure. Receipt writes and configuration mutations use D1 batches and a configuration epoch to fence stale selections. No DNS or provider calls run inside a storage transaction. Existing deliveries keep their selected target IDs; subsequent attempts read the latest target configuration, not a reconstruction of past rules.
+Keep routing pure. Receipt writes and configuration mutations use D1 batches and a configuration epoch to fence stale selections. That epoch is separate from the per-target revision used to reject stale edits. No DNS or provider calls run inside a storage transaction. Subsequent attempts use the original target's latest configuration rather than rerouting; a deleted target leaves only its delivery history.
 
 `VERSION` owns the Worker and frontend package versions. The [Worker API schema](openapi.yaml) is generated offline from its route and validation definitions. The Worker builds its dashboard into `worker/.cloudflare/output/v1/`. It does not depend on a prebuilt dashboard or a separate development proxy.
 

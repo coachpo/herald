@@ -76,6 +76,13 @@ function useBackgroundRefresh(load: (background: boolean) => Promise<void>, acti
   usePolling(poll, historyPollMs, active);
 }
 
+export type RetrySelection = {
+  readonly id: string;
+  readonly messageId: string;
+  readonly messageTitle: string;
+  readonly targetName: string;
+};
+
 /** Where the operator is in history; it outlives the view so a round trip keeps it. */
 export type HistoryView = {
   readonly onlyFailed: boolean;
@@ -84,10 +91,12 @@ export type HistoryView = {
   readonly detailOpen: boolean;
   /** The operator just opened this receipt, so its detail takes focus once loaded. */
   readonly focusDetail: boolean;
+  readonly retrySelection: readonly RetrySelection[];
 };
 
 export const latestHistory: HistoryView = {
   onlyFailed: false, cursors: [], selectedId: null, detailOpen: false, focusDetail: false,
+  retrySelection: [],
 };
 
 export function useMessages(

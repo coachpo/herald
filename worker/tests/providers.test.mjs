@@ -87,6 +87,7 @@ async function listen(server) {
 
 async function fixture(t, cert = "valid") {
   const requests = [], dnsQueries = [], tlsErrors = [];
+  const replies = new Map();
   const socketConnections = new Set();
   const tlsFailure = Promise.withResolvers();
   const dnsWait = Promise.withResolvers();
@@ -143,6 +144,11 @@ async function fixture(t, cert = "valid") {
       authorization: request.headers.authorization ?? null, gotifyKey: request.headers["x-gotify-key"] ?? null,
       body: body ? JSON.parse(body) : null,
     });
+    const reply = replies.get(request.url);
+    if (reply) {
+      reply(response);
+      return;
+    }
     if (request.url === "/slow/push") {
       providerEntered.resolve();
       await providerWait.promise;
@@ -227,6 +233,7 @@ const config :Workerd.Config = (
     requests, dnsQueries, tlsErrors, tlsFailure: tlsFailure.promise,
     get providerConnections() { return providerConnections; },
     useDns(value) { mode = value; },
+    replyTo(path, reply) { replies.set(path, reply); },
     providerEntered: providerEntered.promise,
     releaseProvider: providerWait.resolve,
     async releaseDns() {
@@ -264,7 +271,8 @@ test("Bark, ntfy and Gotify use their HTTP contracts over trusted TLS or HTTP", 
   assert.deepEqual(f.requests, [
     {
       method: "POST", path: "/prefix/push", host, tls: true, sni: host, contentType: "application/json",
-      authorization: null, gotifyKey: null, body: { device_key: "fixture-device", body: message.body, title: message.title },
+      authorization: null, gotifyKey: null,
+      body: { device_key: "fixture-device", body: message.body, title: message.title, level: "active" },
     },
     {
       method: "POST", path: "/ntfy", host, tls: false, sni: null, contentType: "application/json",
@@ -278,6 +286,87 @@ test("Bark, ntfy and Gotify use their HTTP contracts over trusted TLS or HTTP", 
   ]);
   t.diagnostic(JSON.stringify({ requests: f.requests.map(({ method, path, tls, sni }) => ({ method, path, tls, sni })),
     dnsQueries: f.dnsQueries.length }));
+});
+
+test("Bark maps the five priorities without sending a critical alert", { timeout }, async (t) => {
+  const f = await fixture(t);
+  const cases = [[1, "passive"], [2, "passive"], [3, "active"], [4, "active"], [5, "timeSensitive"]];
+  for (const [priority] of cases) {
+    assert.deepEqual(await f.send("bark", bark(base), { data: { ...message, priority } }), successful);
+  }
+  assert.deepEqual(f.requests.map(({ body }) => body.level), cases.map(([, level]) => level));
+});
+
+test("ntfy sends up to 4095 body bytes and 1024 title bytes without truncating", { timeout }, async (t) => {
+  const f = await fixture(t);
+  const config = { server_base_url: `${base}/ntfy`, topic: "inbox" };
+  const exact = { ...message, title: "📨".repeat(256), body: "界".repeat(1365) };
+  for (const data of [
+    { ...exact, title: exact.title + "a" },
+    { ...exact, body: exact.body + "a" },
+    { ...exact, body: exact.body + "aa" },
+  ]) {
+    assert.deepEqual(await f.send("ntfy", config, { data }), failure("payload_too_large"));
+  }
+  assert.equal(f.dnsQueries.length, 0);
+  assert.equal(f.requests.length, 0);
+
+  assert.deepEqual(await f.send("ntfy", config, { data: exact }), successful);
+  assert.deepEqual(f.requests.map(({ body }) => body), [{
+    topic: "inbox", title: exact.title, message: exact.body, priority: exact.priority,
+  }]);
+});
+
+test("Bark rejects impossible APNs sizes locally but lets the server account for its envelope", { timeout }, async (t) => {
+  const f = await fixture(t);
+  const oversize = { ...message, title: "界", body: "界".repeat(1364) + "a" };
+  assert.deepEqual(await f.send("bark", bark(base), { data: oversize }), failure("payload_too_large"));
+  assert.equal(f.dnsQueries.length, 0);
+  assert.equal(f.requests.length, 0);
+
+  const smaller = { ...message, body: "界".repeat(1300) };
+  assert.deepEqual(await f.send("bark", bark(base), { data: smaller }), successful);
+  assert.deepEqual(f.requests.map(({ body }) => body.body), [smaller.body]);
+});
+
+test("only explicit Bark size failures are classified as payload_too_large", { timeout }, async (t) => {
+  const f = await fixture(t);
+  const code = { code: 500, message: "push failed: PayloadTooLarge" };
+  const headers = { "content-type": "application/json; charset=utf-8" };
+  const cases = [
+    ["/apns", 500, code, "payload_too_large"],
+    ["/legacy-apns", 500, { ...code, message: "push failed: APNS push failed: PayloadTooLarge" }, "payload_too_large"],
+    ["/proxy-limit", 413, null, "payload_too_large"],
+    ["/generic", 500, { ...code, message: "push failed: fixture-device" }, "http_500"],
+    ["/unrelated", 500, { ...code, message: "fixture echo: PayloadTooLarge" }, "http_500"],
+    ["/huge-response", 500, { ...code, extra: "x".repeat(4096) }, "http_500"],
+  ];
+  for (const [path, status, body, expected] of cases) {
+    f.replyTo(`${path}/push`, (response) => {
+      response.writeHead(status, headers);
+      if (path === "/huge-response") response.write(JSON.stringify(body));
+      else response.end(JSON.stringify(body));
+    });
+    assert.deepEqual(await f.send("bark", bark(`${base}${path}`)), failure(expected), path);
+  }
+});
+
+test("ntfy size-specific errors are distinct from a generic HTTP 400", { timeout }, async (t) => {
+  const f = await fixture(t);
+  const cases = [
+    ["/attachments-disabled", 400, { code: 40014, error: "invalid request: attachments not allowed" }, "payload_too_large"],
+    ["/title-limit", 400, { code: 40057, error: "invalid request: title is too large" }, "payload_too_large"],
+    ["/json-limit", 413, { code: 41303, error: "JSON body too large" }, "payload_too_large"],
+    ["/invalid-request", 400, { code: 40017, error: "invalid request: request body must be message JSON" }, "http_400"],
+  ];
+  for (const [path, status, reply, expected] of cases) {
+    f.replyTo(path, (response) => {
+      response.writeHead(status, { "content-type": "application/json" });
+      response.end(JSON.stringify({ http: status, ...reply }));
+    });
+    const data = { ...message, body: "x".repeat(3000) }; // More than a 2 KiB server limit, less than Herald's limit.
+    assert.deepEqual(await f.send("ntfy", { server_base_url: `${base}${path}`, topic: "inbox" }, { data }), failure(expected));
+  }
 });
 
 test("disallowed legacy destinations do not reach DNS or establish provider connections", { timeout }, async (t) => {

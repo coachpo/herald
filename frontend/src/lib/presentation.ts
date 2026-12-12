@@ -76,6 +76,8 @@ export function deliveryErrorText(code: string): string {
       return "Herald couldn’t confirm that the target’s domain resolves only to public addresses: a DNS lookup failed, the domain has no A or AAAA record, or a record points to a private or reserved address. Nothing was sent.";
     case "unsupported_target":
       return "This target is not supported by the Worker. The delivery was not sent or redirected.";
+    case "payload_too_large":
+      return "The message is too large for this provider. Shorten it and send it as a new message.";
     case "target_unavailable":
       return "The target’s saved configuration was unavailable, so nothing was sent.";
     case "interrupted":

@@ -576,7 +576,7 @@
             }
           },
           "503": {
-            "description": "Storage is unavailable",
+            "description": "Required service is unavailable, including invalid Worker token configuration (auth_not_configured)",
             "content": {
               "application/json": {
                 "schema": {
@@ -993,7 +993,7 @@
             }
           },
           "503": {
-            "description": "Storage is unavailable",
+            "description": "Required service is unavailable, including invalid Worker token configuration (auth_not_configured)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1295,7 +1295,7 @@
             }
           },
           "503": {
-            "description": "Storage is unavailable",
+            "description": "Required service is unavailable, including invalid Worker token configuration (auth_not_configured)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1441,7 +1441,7 @@
             }
           },
           "503": {
-            "description": "Storage is unavailable",
+            "description": "Required service is unavailable, including invalid Worker token configuration (auth_not_configured)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1605,7 +1605,7 @@
             }
           },
           "503": {
-            "description": "Storage is unavailable",
+            "description": "Required service is unavailable, including invalid Worker token configuration (auth_not_configured)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1959,7 +1959,7 @@
             }
           },
           "503": {
-            "description": "Storage is unavailable",
+            "description": "Required service is unavailable, including invalid Worker token configuration (auth_not_configured)",
             "content": {
               "application/json": {
                 "schema": {
@@ -2226,7 +2226,7 @@
             }
           },
           "503": {
-            "description": "Storage is unavailable",
+            "description": "Required service is unavailable, including invalid Worker token configuration (auth_not_configured)",
             "content": {
               "application/json": {
                 "schema": {
@@ -2821,7 +2821,7 @@
             }
           },
           "503": {
-            "description": "Storage is unavailable",
+            "description": "Required service is unavailable, including invalid Worker token configuration (auth_not_configured)",
             "content": {
               "application/json": {
                 "schema": {
@@ -2905,6 +2905,12 @@
                           "id": {
                             "type": "string"
                           },
+                          "revision": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 9007199254740991,
+                            "description": "The target revision, starting at zero; send the revision you read when editing or changing availability."
+                          },
                           "kind": {
                             "type": "string",
                             "enum": [
@@ -2925,6 +2931,7 @@
                           "is_default",
                           "enabled",
                           "id",
+                          "revision",
                           "kind"
                         ],
                         "additionalProperties": false
@@ -3016,7 +3023,7 @@
             }
           },
           "503": {
-            "description": "Storage is unavailable",
+            "description": "Required service is unavailable, including invalid Worker token configuration (auth_not_configured)",
             "content": {
               "application/json": {
                 "schema": {
@@ -3178,6 +3185,12 @@
                     "id": {
                       "type": "string"
                     },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991,
+                      "description": "The target revision, starting at zero; send the revision you read when editing or changing availability."
+                    },
                     "kind": {
                       "type": "string",
                       "enum": [
@@ -3198,6 +3211,7 @@
                     "is_default",
                     "enabled",
                     "id",
+                    "revision",
                     "kind"
                   ],
                   "additionalProperties": false
@@ -3396,7 +3410,7 @@
             }
           },
           "503": {
-            "description": "Storage is unavailable",
+            "description": "Required service is unavailable, including invalid Worker token configuration (auth_not_configured)",
             "content": {
               "application/json": {
                 "schema": {
@@ -3526,15 +3540,22 @@
                       "ntfy",
                       "gotify"
                     ]
+                  },
+                  "revision": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991,
+                    "description": "The target revision, starting at zero; send the revision you read when editing or changing availability."
                   }
                 },
                 "required": [
                   "name",
                   "config",
-                  "kind"
+                  "kind",
+                  "revision"
                 ],
                 "additionalProperties": false,
-                "description": "A Bark, ntfy, or Gotify target using a public domain on HTTP:80 or HTTPS:443."
+                "description": "Replace a target at the supplied revision. A different publish address requires an explicit provider credential, or an empty access_token for ntfy without authentication."
               }
             }
           }
@@ -3570,6 +3591,12 @@
                     "id": {
                       "type": "string"
                     },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991,
+                      "description": "The target revision, starting at zero; send the revision you read when editing or changing availability."
+                    },
                     "kind": {
                       "type": "string",
                       "enum": [
@@ -3590,6 +3617,7 @@
                     "is_default",
                     "enabled",
                     "id",
+                    "revision",
                     "kind"
                   ],
                   "additionalProperties": false
@@ -3674,7 +3702,7 @@
             }
           },
           "409": {
-            "description": "Target changed during update, or its kind cannot change with unfinished deliveries",
+            "description": "Target revision has changed, or its kind cannot change with unfinished deliveries",
             "content": {
               "application/json": {
                 "schema": {
@@ -3864,7 +3892,7 @@
             }
           },
           "503": {
-            "description": "Storage is unavailable",
+            "description": "Required service is unavailable, including invalid Worker token configuration (auth_not_configured)",
             "content": {
               "application/json": {
                 "schema": {
@@ -3929,10 +3957,17 @@
                 "properties": {
                   "enabled": {
                     "type": "boolean"
+                  },
+                  "revision": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991,
+                    "description": "The target revision, starting at zero; send the revision you read when editing or changing availability."
                   }
                 },
                 "required": [
-                  "enabled"
+                  "enabled",
+                  "revision"
                 ],
                 "additionalProperties": false
               }
@@ -4020,7 +4055,7 @@
             }
           },
           "409": {
-            "description": "Target configuration changed during enablement",
+            "description": "Target revision has changed",
             "content": {
               "application/json": {
                 "schema": {
@@ -4210,7 +4245,7 @@
             }
           },
           "503": {
-            "description": "Storage is unavailable",
+            "description": "Required service is unavailable, including invalid Worker token configuration (auth_not_configured)",
             "content": {
               "application/json": {
                 "schema": {
@@ -4347,7 +4382,7 @@
             }
           },
           "409": {
-            "description": "Target is referenced by a rule or unfinished delivery",
+            "description": "Target is referenced by a rule or has a pending, sending, or retrying delivery",
             "content": {
               "application/json": {
                 "schema": {
@@ -4423,7 +4458,7 @@
             }
           },
           "503": {
-            "description": "Storage is unavailable",
+            "description": "Required service is unavailable, including invalid Worker token configuration (auth_not_configured)",
             "content": {
               "application/json": {
                 "schema": {
@@ -4658,7 +4693,7 @@
             }
           },
           "409": {
-            "description": "Only failed deliveries may be retried",
+            "description": "Delivery is not failed, or its target no longer exists",
             "content": {
               "application/json": {
                 "schema": {
@@ -4734,7 +4769,339 @@
             }
           },
           "503": {
-            "description": "Storage is unavailable",
+            "description": "Required service is unavailable, including invalid Worker token configuration (auth_not_configured)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "detail": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "field": {
+                            "type": "string"
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "field",
+                          "code"
+                        ],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": [
+                    "detail"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/deliveries/retry": {
+      "post": {
+        "summary": "Reopen selected failed deliveries",
+        "security": [
+          {
+            "admin": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "delivery_ids": {
+                    "minItems": 1,
+                    "maxItems": 100,
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "description": "Explicit delivery IDs. Duplicates are ignored, keeping first occurrence order."
+                  }
+                },
+                "required": [
+                  "delivery_ids"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Result per distinct delivery ID; requeued jobs are not sent yet",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "results": {
+                      "type": "array",
+                      "items": {
+                        "oneOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "delivery_id": {
+                                "type": "string"
+                              },
+                              "status": {
+                                "type": "string",
+                                "const": "requeued"
+                              }
+                            },
+                            "required": [
+                              "delivery_id",
+                              "status"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "delivery_id": {
+                                "type": "string"
+                              },
+                              "status": {
+                                "type": "string",
+                                "const": "skipped"
+                              },
+                              "reason": {
+                                "type": "string",
+                                "enum": [
+                                  "delivery_not_found",
+                                  "only_failed_deliveries_can_retry",
+                                  "target_unavailable"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "delivery_id",
+                              "status",
+                              "reason"
+                            ],
+                            "additionalProperties": false
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "results"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Bearer token is missing or invalid for this operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "detail": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "field": {
+                            "type": "string"
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "field",
+                          "code"
+                        ],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": [
+                    "detail"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body exceeds 1 MiB",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "detail": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "field": {
+                            "type": "string"
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "field",
+                          "code"
+                        ],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": [
+                    "detail"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Content-Type must be application/json",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "detail": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "field": {
+                            "type": "string"
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "field",
+                          "code"
+                        ],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": [
+                    "detail"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "detail": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "field": {
+                            "type": "string"
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "field",
+                          "code"
+                        ],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": [
+                    "detail"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "detail": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "field": {
+                            "type": "string"
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "field",
+                          "code"
+                        ],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": [
+                    "detail"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Required service is unavailable, including invalid Worker token configuration (auth_not_configured)",
             "content": {
               "application/json": {
                 "schema": {
@@ -4881,7 +5248,7 @@
             }
           },
           "503": {
-            "description": "Storage is unavailable",
+            "description": "Required service is unavailable, including invalid Worker token configuration (auth_not_configured)",
             "content": {
               "application/json": {
                 "schema": {

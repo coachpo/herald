@@ -143,18 +143,25 @@ function parseTargetUrl(value: string): ParsedTargetUrl {
   return { url };
 }
 
-export function targetUrl(kind: TargetKind, config: TargetConfig): URL | null {
+function publishUrl(kind: Exclude<TargetKind, "mqtt">, base: URL): URL {
+  if (kind !== "ntfy") {
+    base.pathname = `${base.pathname.replace(/\/+$/, "")}/${kind === "bark" ? "push" : "message"}`;
+  }
+  return base;
+}
+
+export function targetPublishUrl(kind: TargetKind, config: TargetConfig): URL | null {
   if (kind === "mqtt" || typeof config.server_base_url !== "string") return null;
   const result = parseTargetUrl(config.server_base_url);
-  return "url" in result ? result.url : null;
+  return "url" in result ? publishUrl(kind, result.url) : null;
 }
 
 export function targetConfigSupported(kind: TargetKind, config: TargetConfig): boolean {
-  return targetUrl(kind, config) !== null;
+  return targetPublishUrl(kind, config) !== null;
 }
 
 export async function normalizeTargetConfig(
-  kind: TargetKind, config: Record<string, unknown>,
+  kind: TargetKind, config: Record<string, unknown>, previous?: { kind: TargetKind; config: TargetConfig },
 ): Promise<TargetConfig> {
   if (kind === "mqtt") throw new ApiError("unsupported_target", 422);
   if (Object.keys(config).some((field) => !allowedFields[kind].includes(field))) configError("config", "extra_forbidden");
@@ -164,17 +171,26 @@ export async function normalizeTargetConfig(
     if (resolved.error === "unsupported_target") throw new ApiError("unsupported_target", 422);
     configError("config.server_base_url", "value_error");
   }
-  const result: TargetConfig = { server_base_url: baseUrl.replace(/\/+$/, "") };
+  const savedBaseUrl = baseUrl.replace(/\/+$/, "");
+  const result: TargetConfig = { server_base_url: savedBaseUrl };
+  const retargeted = previous !== undefined &&
+    targetPublishUrl(previous.kind, previous.config)?.href !== publishUrl(kind, new URL(savedBaseUrl)).href;
+  // Reuse a stored credential only for the same provider kind and publish endpoint.
+  const input = previous?.kind === kind && !retargeted ? mergeTargetSecrets(config, previous.config) : config;
   // Bark and ntfy also accept a device key or topic in the URL path. A copied
   // topic or device URL therefore reaches a different publish endpoint, which
   // answers 2xx while showing the wrong text, so reject it before saving.
   const segments = resolved.url.pathname.split("/").filter(Boolean);
   if (kind === "bark") {
-    result.device_key = stringField(config, "device_key");
+    result.device_key = stringField(input, "device_key");
     if (segments.includes(result.device_key)) configError("config.server_base_url", "contains_device_key");
   } else if (kind === "ntfy") {
     const topic = stringField(config, "topic");
-    const token = stringField(config, "access_token", true);
+    if (retargeted && input.access_token == null) {
+      configError("config.access_token", input.access_token === undefined ? "missing" : "string_type");
+    }
+    const token = stringField(input, "access_token", true);
+    if (retargeted && token === "" && input.access_token !== "") configError("config.access_token", "string_too_short");
     if (!/^[A-Za-z0-9_-]+$/.test(topic)) configError("config.topic", "value_error");
     if (topic.length > ntfyTopicMaxLength) configError("config.topic", "string_too_long");
     if (token && /[\r\n]/.test(token)) configError("config.access_token", "value_error");
@@ -182,7 +198,7 @@ export async function normalizeTargetConfig(
     result.topic = topic;
     if (token !== undefined) result.access_token = token;
   } else {
-    const token = stringField(config, "app_token");
+    const token = stringField(input, "app_token");
     if (/[\r\n]/.test(token)) configError("config.app_token", "value_error");
     result.app_token = token;
   }
@@ -194,7 +210,7 @@ export async function normalizeTargetConfig(
   return result;
 }
 
-export function mergeTargetSecrets(config: Record<string, unknown>, previous: TargetConfig): Record<string, unknown> {
+function mergeTargetSecrets(config: Record<string, unknown>, previous: TargetConfig): Record<string, unknown> {
   const result = { ...config };
   for (const field of secretFields) {
     if (!Object.hasOwn(result, field) && Object.hasOwn(previous, field)) result[field] = previous[field];

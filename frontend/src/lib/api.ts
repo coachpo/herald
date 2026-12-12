@@ -54,6 +54,7 @@ export async function api<T>(
 // Worker error codes that any request can return; route-specific codes are
 // explained by their callers, and unknown codes are shown as received.
 const commonErrors = new Map([
+  ["auth_not_configured", "Herald’s authentication isn’t configured. Check that HERALD_ADMIN_TOKEN and HERALD_INGEST_TOKEN are distinct and each at least 32 characters."],
   ["storage_unavailable", "Herald couldn’t read or write its storage (storage_unavailable). Try again; if it keeps failing, check the D1 database and that HERALD_ENCRYPTION_KEY is the key the saved targets were encrypted with."],
   ["service_not_configured", "The Worker isn’t fully configured (service_not_configured). Check its HERALD_ENCRYPTION_KEY secret."],
   ["internal_error", "The Worker hit an unexpected error (internal_error)."],

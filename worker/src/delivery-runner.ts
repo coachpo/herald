@@ -24,7 +24,9 @@ async function attempt(
     await deliverTarget(claim.kind, config, claim.message, signal);
     return { error: null };
   } catch (error) {
-    if (error instanceof DeliveryError) return { error: error.code, permanent: error.code === "unsupported_target" };
+    if (error instanceof DeliveryError) {
+      return { error: error.code, permanent: error.code === "unsupported_target" || error.code === "payload_too_large" };
+    }
     return { error: signal.aborted ? "timeout" : "transport_error" };
   }
 }

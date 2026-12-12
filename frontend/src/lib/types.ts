@@ -3,6 +3,7 @@ export type Kind = SupportedKind | "mqtt";
 export type Config = Record<string, string | number | boolean>;
 export type Target = {
   id: string;
+  revision: number;
   name: string;
   kind: Kind;
   config: Config;
@@ -10,7 +11,7 @@ export type Target = {
   enabled: boolean;
   delivery_error?: "unsupported_target";
 };
-export type TargetInput = Omit<Target, "id" | "kind" | "delivery_error"> & {
+export type TargetInput = Omit<Target, "id" | "revision" | "kind" | "delivery_error"> & {
   kind: SupportedKind;
 };
 export type RoutingCondition =
@@ -43,6 +44,14 @@ export type Delivery = {
   updated_at: string;
   completed_at: string | null;
 };
+export type RetrySkipReason =
+  | "delivery_not_found"
+  | "only_failed_deliveries_can_retry"
+  | "target_unavailable";
+export type DeliveryRetryResult =
+  | { delivery_id: string; status: "requeued" }
+  | { delivery_id: string; status: "skipped"; reason: RetrySkipReason };
+export type DeliveryRetryBatch = { results: DeliveryRetryResult[] };
 export type Message = {
   id: string;
   title: string;

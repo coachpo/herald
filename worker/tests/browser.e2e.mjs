@@ -20,7 +20,7 @@ const macEdge = "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
 const browserPath = process.env.HERALD_BROWSER_EXECUTABLE ||
   (process.platform === "darwin" && existsSync(macEdge) ? macEdge : undefined);
 
-async function fixture(t) {
+async function fixture(t, { authMisconfigured = false } = {}) {
   const [config, entry] = await Promise.all([
     readFile(new URL("worker.config.json", workerOutput), "utf8").then(JSON.parse),
     readFile(new URL("assets/index.html", workerOutput), "utf8"),
@@ -105,7 +105,7 @@ async function fixture(t) {
           ...config.env,
           DB: { type: "d1", id: randomUUID(), dev: { remote: false } },
           HERALD_ADMIN_TOKEN: { type: "text", value: admin },
-          HERALD_INGEST_TOKEN: { type: "text", value: ingest },
+          HERALD_INGEST_TOKEN: { type: "text", value: authMisconfigured ? admin : ingest },
           HERALD_ENCRYPTION_KEY: { type: "text", value: key },
           TEST_CONTROL: {
             type: "fetcher",
@@ -297,19 +297,25 @@ test("the built dashboard manages real D1 and scheduled delivery at one origin",
     method: "PUT",
     headers: { authorization: `Bearer ${f.admin}`, "content-type": "application/json" },
     body: JSON.stringify({
-      name: target.name, kind: target.kind, is_default: true,
+      name: target.name, kind: target.kind, is_default: true, revision: target.revision,
       config: { ...target.config, topic: "browser-tests-updated" },
     }),
   });
   assert.equal(revised.status, 200);
+  const { revision: newerRevision } = await revised.json();
   assert.ok(await inboxTarget.getByText("browser-tests", { exact: true }).isVisible());
   f.dnsStatus = 2;
-  const disabling = page.waitForResponse((response) => new URL(response.url()).pathname === targetPath &&
-    ["PUT", "PATCH"].includes(response.request().method()));
   await inboxTarget.getByRole("button", { name: "Disable Fixture inbox" }).click();
   // It is the only enabled default, so unmatched automatic receipts would be rejected.
   const disableDialog = page.getByRole("dialog", { name: "Disable delivery target?" });
   await disableDialog.getByText(/only enabled default target/).waitFor();
+  const staleDisable = requestOf(page, "PATCH", targetPath);
+  await disableDialog.getByRole("button", { name: "Disable target", exact: true }).click();
+  assert.equal((await staleDisable).status(), 409);
+  await page.getByRole("alert").getByText(/This target changed before its availability was saved/).waitFor();
+  assert.ok(await inboxTarget.getByText("Enabled", { exact: true }).isVisible());
+  await inboxTarget.getByRole("button", { name: "Disable Fixture inbox" }).click();
+  const disabling = requestOf(page, "PATCH", targetPath);
   await disableDialog.getByRole("button", { name: "Disable target", exact: true }).click();
   const disabled = await disabling;
   await inboxTarget.getByText("Disabled", { exact: true }).waitFor();
@@ -318,7 +324,7 @@ test("the built dashboard manages real D1 and scheduled delivery at one origin",
     "disabling from a stale list must preserve the newer topic");
   assert.equal(disabled.status(), 204);
   assert.equal(disabled.request().method(), "PATCH");
-  assert.deepEqual(disabled.request().postDataJSON(), { enabled: false });
+  assert.deepEqual(disabled.request().postDataJSON(), { enabled: false, revision: newerRevision });
   const enableDenied = requestOf(page, "PATCH", targetPath);
   await inboxTarget.getByRole("button", { name: "Enable Fixture inbox" }).click();
   assert.equal((await enableDenied).status(), 422);
@@ -329,7 +335,7 @@ test("the built dashboard manages real D1 and scheduled delivery at one origin",
   await inboxTarget.getByRole("button", { name: "Enable Fixture inbox" }).click();
   const enabled = await enabling;
   assert.equal(enabled.status(), 204);
-  assert.deepEqual(enabled.request().postDataJSON(), { enabled: true });
+  assert.deepEqual(enabled.request().postDataJSON(), { enabled: true, revision: newerRevision + 1 });
   await inboxTarget.getByText("Enabled", { exact: true }).waitFor();
 
   const ciphertext = await f.encrypted({ broker_host: providerHost, broker_port: 1883, topic: "old" });
@@ -735,6 +741,103 @@ async function composerFixture(t, { fakeClock = false } = {}) {
   return { f, target, page, navigation, openComposer, title, body, store, confirmationError, detail, storedReceipts, dropConfirmation, recover };
 }
 
+test("selected failed deliveries can be requeued across receipts without sending immediately", { timeout: 25_000 }, async (t) => {
+  const { f, target, page, detail } = await composerFixture(t);
+  await page.setViewportSize({ width: 390, height: 480 });
+  const sameNamedTarget = await fetch(new URL("/api/targets", f.base), {
+    method: "POST",
+    headers: { authorization: `Bearer ${f.admin}`, "content-type": "application/json" },
+    body: JSON.stringify({
+      name: target.name, kind: target.kind, config: { ...target.config, topic: "same-name-target" },
+    }),
+  });
+  assert.equal(sameNamedTarget.status, 201);
+  const { id: twinTargetId } = await sameNamedTarget.json();
+  const targetIds = [[target.id], [target.id, twinTargetId], [target.id]];
+  const sharedTitle = "Shared batch receipt";
+  const bodies = ["First batch receipt", "Second batch receipt", "Retired target receipt"];
+  const ids = await Promise.all(bodies.map(async (body, index) => {
+    const response = await fetch(new URL("/api/ingest", f.base), {
+      method: "POST",
+      headers: { authorization: `Bearer ${f.ingest}`, "content-type": "application/json" },
+      body: JSON.stringify({ body, title: sharedTitle, target_ids: targetIds[index] }),
+    });
+    assert.equal(response.status, 201);
+    const { message_id } = await response.json();
+    return message_id;
+  }));
+  await f.db.batch([
+    f.db.prepare(`UPDATE deliveries SET status = 'failed', attempts = 3, cycle_attempts = 3,
+      last_error = 'http_500', completed_at = ?1`).bind(f.now),
+    f.db.prepare("UPDATE deliveries SET target_id = NULL, last_error = 'payload_too_large' WHERE message_id = ?1").bind(ids[2]),
+  ]);
+  const selectedByReceipt = await Promise.all(ids.slice(0, 2).map((id, index) =>
+    Promise.all(targetIds[index].map((targetId) =>
+      f.db.prepare("SELECT id FROM deliveries WHERE message_id = ?1 AND target_id = ?2").bind(id, targetId).first("id"),
+    )),
+  ));
+  const [requeuedId, ...skippedIds] = selectedByReceipt.flat();
+
+  const failed = requestOf(page, "GET", "/api/messages", (url) => url.searchParams.get("delivery_status") === "failed");
+  await page.getByRole("button", { name: "Failed deliveries", exact: true }).click();
+  assert.equal((await failed).status(), 200);
+  const history = page.getByRole("region", { name: "Message history", exact: true });
+  const select = detail.getByRole("checkbox", { name: "Select for batch retry" });
+  for (const [index, body] of bodies.slice(0, 2).entries()) {
+    await history.getByRole("button", { name: new RegExp(body) }).click();
+    await detail.locator(".message-body").filter({ hasText: body }).waitFor();
+    for (const id of selectedByReceipt[index]) {
+      await select.and(page.locator(`[aria-describedby="delivery-${id}"]`)).check();
+    }
+    await detail.getByRole("button", { name: "Back to messages", exact: true }).click();
+  }
+  await page.getByText("3 failed deliveries selected", { exact: true }).waitFor();
+  await history.getByRole("button", { name: new RegExp(bodies[2]) }).click();
+  await detail.getByText("This target no longer exists. This delivery can’t be retried.").waitFor();
+  await detail.getByText(/The message is too large for this provider/).waitFor();
+  assert.equal(await select.count(), 0);
+  assert.equal(await detail.getByRole("button", { name: "Retry failed delivery" }).count(), 0);
+
+  // Another session requeues the same receipt's two same-named targets first.
+  for (const id of skippedIds) {
+    const alreadyRequeued = await fetch(new URL(`/api/deliveries/${id}/retry`, f.base), {
+      method: "POST",
+      headers: { authorization: `Bearer ${f.admin}` },
+    });
+    assert.equal(alreadyRequeued.status, 200);
+    assert.equal((await alreadyRequeued.json()).status, "pending");
+  }
+  const retried = requestOf(page, "POST", "/api/deliveries/retry");
+  await page.getByRole("button", { name: "Retry selected deliveries", exact: true }).click();
+  const response = await retried;
+  assert.equal(response.status(), 200);
+  assert.deepEqual(response.request().postDataJSON(), { delivery_ids: [requeuedId, ...skippedIds] });
+  assert.deepEqual(await response.json(), {
+    results: [
+      { delivery_id: requeuedId, status: "requeued" },
+      ...skippedIds.map((id) => ({ delivery_id: id, status: "skipped", reason: "only_failed_deliveries_can_retry" })),
+    ],
+  });
+  const outcome = page.locator(".retry-outcome");
+  await outcome.getByText("1 failed delivery queued for another attempt. This is not yet a successful delivery.").waitFor();
+  assert.equal(await outcome.getByRole("listitem").getByText(/This delivery is no longer failed/).count(), 2);
+  for (const id of [...skippedIds, skippedIds[1]]) {
+    await outcome.getByRole("button", { name: `Open delivery ${id}`, exact: true }).click();
+    await detail.locator(".message-body").filter({ hasText: bodies[1] }).waitFor();
+    const focused = detail.locator(`[id="delivery-${id}"]:focus`);
+    await focused.waitFor();
+    assert.ok(await focused.evaluate((element) => {
+      const { top, bottom } = element.getBoundingClientRect();
+      return top >= 0 && bottom <= window.innerHeight;
+    }), "the selected delivery heading is in the viewport");
+  }
+  await detail.getByRole("button", { name: "Back to messages", exact: true }).click();
+  await history.getByRole("button", { name: /First batch receipt/ }).waitFor({ state: "hidden" });
+  await history.getByRole("button", { name: /Second batch receipt/ }).waitFor({ state: "hidden" });
+  assert.ok(await history.getByRole("button", { name: /Retired target receipt/ }).isVisible());
+  assert.deepEqual(f.providerCalls, []);
+});
+
 test("composer retries an unconfirmed receipt without queuing a second delivery", { timeout: 25_000 }, async (t) => {
   const {
     page, navigation, openComposer, title, body, store, detail, storedReceipts, dropConfirmation, recover, confirmationError,
@@ -807,7 +910,7 @@ test("composer recovers an unchanged explicit receipt after its target becomes u
   const disabled = await fetch(new URL(`/api/targets/${target.id}`, f.base), {
     method: "PATCH",
     headers: { authorization: `Bearer ${f.admin}`, "content-type": "application/json" },
-    body: JSON.stringify({ enabled: false }),
+    body: JSON.stringify({ enabled: false, revision: target.revision }),
   });
   assert.equal(disabled.status, 204);
   await refresh.click();
@@ -964,11 +1067,12 @@ test("target editor starts from the saved target after another session changed i
     method: "PUT",
     headers: { authorization: `Bearer ${f.admin}`, "content-type": "application/json" },
     body: JSON.stringify({
-      name: target.name, kind: target.kind, is_default: true,
+      name: target.name, kind: target.kind, is_default: true, revision: target.revision,
       config: { ...target.config, topic: "changed-elsewhere", access_token: accessToken },
     }),
   });
   assert.equal(changed.status, 200);
+  const changedTarget = await changed.json();
   assert.ok(await row.getByText("browser-tests", { exact: true }).isVisible(), "this tab still shows its earlier list");
 
   const opened = requestOf(page, "GET", "/api/targets");
@@ -984,10 +1088,28 @@ test("target editor starts from the saved target after another session changed i
   await row.getByRole("button", { name: "Edit Fixture inbox" }).click();
   assert.equal(await editor.getByLabel("Topic").inputValue(), "changed-elsewhere");
   await editor.getByLabel("Target name").fill("Renamed inbox");
+  const concurrent = await fetch(new URL(`/api/targets/${target.id}`, f.base), {
+    method: "PUT",
+    headers: { authorization: `Bearer ${f.admin}`, "content-type": "application/json" },
+    body: JSON.stringify({
+      name: "Name from another session", kind: target.kind, is_default: true,
+      config: changedTarget.config, revision: changedTarget.revision,
+    }),
+  });
+  assert.equal(concurrent.status, 200);
+  const latestTarget = await concurrent.json();
+  const stale = requestOf(page, "PUT", `/api/targets/${target.id}`);
+  await editor.getByRole("button", { name: "Save target", exact: true }).click();
+  assert.equal((await stale).status(), 409);
+  await editor.getByRole("alert").getByText(/This target changed after you opened the editor/).waitFor();
+  assert.equal(await editor.getByLabel("Target name").inputValue(), "Renamed inbox");
+  assert.ok(await editor.getByRole("button", { name: "Save target", exact: true }).isDisabled());
+  await editor.getByRole("button", { name: "Use latest revision", exact: true }).click();
   const saved = requestOf(page, "PUT", `/api/targets/${target.id}`);
   await editor.getByRole("button", { name: "Save target", exact: true }).click();
   const response = await saved;
   assert.equal(response.status(), 200);
+  assert.equal(response.request().postDataJSON().revision, latestTarget.revision);
   assert.equal(response.request().postDataJSON().config.topic, "changed-elsewhere");
   assert.equal("access_token" in response.request().postDataJSON().config, false, "a blank secret is omitted, not cleared");
   const stored = await fetch(new URL("/api/targets", f.base), { headers: { authorization: `Bearer ${f.admin}` } });
@@ -1020,6 +1142,20 @@ test("target editor starts from the saved target after another session changed i
   assert.equal(JSON.stringify(await (await fetch(new URL("/api/targets", f.base), {
     headers: { authorization: `Bearer ${f.admin}` },
   })).json()).includes(accessToken), false);
+
+  await renamed.getByRole("button", { name: "Edit Renamed inbox" }).click();
+  await editor.getByLabel("Access token (optional)").fill(randomBytes(16).toString("base64url"));
+  await editor.getByLabel("Server URL").fill(`https://${providerHost}/another-path`);
+  const noToken = editor.getByRole("checkbox", { name: "Use the new address without a token" });
+  await noToken.waitFor();
+  assert.equal(await noToken.isChecked(), false);
+  assert.equal(await editor.getByLabel("Access token (optional)").inputValue(), "");
+  await noToken.check();
+  const moved = requestOf(page, "PUT", `/api/targets/${target.id}`);
+  await editor.getByRole("button", { name: "Save target", exact: true }).click();
+  const movedResponse = await moved;
+  assert.equal(movedResponse.status(), 200);
+  assert.equal(movedResponse.request().postDataJSON().config.access_token, "");
 });
 
 test("leaving the composer during a send keeps the draft retryable with the same key", { timeout: 25_000 }, async (t) => {
@@ -1055,6 +1191,28 @@ test("leaving the composer during a send keeps the draft retryable with the same
   await confirmationError.waitFor();
   await recover(stored.id, "Left mid-send");
   assert.deepEqual(await storedReceipts(), [stored]);
+});
+
+test("the dashboard keeps its saved token when the Worker is misconfigured", { timeout: 25_000 }, async (t) => {
+  const f = await fixture(t, { authMisconfigured: true });
+  const browser = await chromium.launch({
+    executablePath: browserPath,
+    args: ["--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"],
+  });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ serviceWorkers: "block" });
+  page.setDefaultTimeout(7_500);
+  await page.context().route("**/*", (route) =>
+    new URL(route.request().url()).origin === f.base.origin ? route.continue() : route.abort("blockedbyclient"));
+  await page.addInitScript(({ name, token }) => sessionStorage.setItem(name, token), { name: tokenStorage, token: f.admin });
+  const unavailable = requestOf(page, "GET", "/api/session");
+  await page.goto(f.base.href);
+  const response = await unavailable;
+  assert.equal(response.status(), 503);
+  assert.equal(await response.headerValue("www-authenticate"), null);
+  assert.deepEqual(await response.json(), { detail: "auth_not_configured" });
+  await page.getByRole("alert").getByText(/Herald’s authentication isn’t configured/).waitFor();
+  assert.equal(await page.evaluate((name) => sessionStorage.getItem(name), tokenStorage), f.admin);
 });
 
 test("the dashboard still connects when the browser blocks site storage", { timeout: 25_000 }, async (t) => {

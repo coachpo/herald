@@ -76,7 +76,7 @@ async function fixture(t, { alternateKey = false } = {}) {
     // This is the entire outbound transport for both Workers. Nothing forwards
     // requests beyond workerd's controlled service binding.
     assert.equal(url.origin, 'https://provider.example');
-    assert.ok(['/ntfy', '/other'].includes(url.pathname));
+    assert.ok(['/ntfy', '/other', '/other/message'].includes(url.pathname));
     assert.equal(request.method, 'POST');
     const { message } = await request.json();
     providerCalls.push(message);
@@ -148,7 +148,7 @@ async function fixture(t, { alternateKey = false } = {}) {
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: AbortSignal.any([t.signal, AbortSignal.timeout(timeout / 2)]),
     });
-    return { status: response.status, payload: await response.json() };
+    return { status: response.status, payload: response.status === 204 ? null : await response.json() };
   }
 
   // Use workerd's scheduled RPC, not a test HTTP route or an injected handler.
@@ -355,6 +355,160 @@ test('attempt budgets, backoff and failed-only manual retry retain cumulative at
   t.diagnostic(JSON.stringify({ backoffSeconds: backoffs, terminalAttempts: 5,
     concurrentRetries: retries.map(({ status }) => status).sort(),
     afterRetry: { status: sent.status, total: sent.attempts, cycle: sent.cycle_attempts } }));
+});
+
+test('ntfy content at the attachment threshold fails permanently without affecting another target', { timeout }, async (t) => {
+  const f = await fixture(t);
+  const ntfy = await target(f);
+  const gotify = await f.request('POST', '/api/targets', {
+    name: 'Gotify', kind: 'gotify', config: { server_base_url: 'https://provider.example/other', app_token: 'fixture-token' },
+  });
+  assert.equal(gotify.status, 201);
+  const body = '界'.repeat(1365) + 'a';
+  const received = await f.request('POST', '/api/ingest', { body, target_ids: [ntfy, gotify.payload.id] });
+  assert.equal(received.status, 201);
+  const dns = f.dnsCalls;
+  assert.equal((await f.scheduled()).outcome, 'ok');
+  assert.deepEqual(f.providerCalls, [body]);
+  assert.equal(f.dnsCalls - dns, 2, 'only Gotify resolves its destination');
+  const detail = await f.request('GET', `/api/messages/${received.payload.message_id}`);
+  assert.equal(detail.status, 200);
+  assert.equal(detail.payload.body, body);
+  const outcomes = detail.payload.deliveries.map(({ target_id, status, last_error, attempts }) =>
+    ({ target_id, status, last_error, attempts }));
+  assert.deepEqual(outcomes.find((row) => row.target_id === ntfy), {
+    target_id: ntfy, status: 'failed', last_error: 'payload_too_large', attempts: 1,
+  });
+  assert.deepEqual(outcomes.find((row) => row.target_id === gotify.payload.id), {
+    target_id: gotify.payload.id, status: 'sent', last_error: null, attempts: 1,
+  });
+});
+
+test('batch retry reopens only selected failures with an existing target', { timeout }, async (t) => {
+  const f = await fixture(t);
+  const retained = await target(f);
+  const retired = await target(f, 'other', false);
+  for (const body of ['first', 'second', 'unchosen', 'already-sent', 'pending']) {
+    await submit(f, body, [retained]);
+  }
+  await submit(f, 'target-deleted', [retired]);
+  const byBody = async () => Object.fromEntries((await f.rows()).map((row) => [row.body, row]));
+  const ids = await byBody();
+  const previous = f.now - retentionSeconds - 1;
+  const fail = (id) => f.db.prepare(`
+    UPDATE deliveries SET status = 'failed', attempts = 5, cycle_attempts = 5,
+      last_error = 'http_503', available_at = ?2, completed_at = ?2 WHERE id = ?1
+  `).bind(id, previous);
+  await f.db.batch([
+    ...['first', 'second', 'unchosen', 'target-deleted'].map((body) => fail(ids[body].id)),
+    f.db.prepare("UPDATE deliveries SET status = 'sent', completed_at = ?2 WHERE id = ?1")
+      .bind(ids['already-sent'].id, f.now),
+    f.db.prepare('UPDATE deliveries SET available_at = ?2 WHERE id = ?1').bind(ids.pending.id, f.now + 60),
+    f.db.prepare('UPDATE targets SET enabled = 0 WHERE id = ?').bind(retained),
+    f.db.prepare('DELETE FROM targets WHERE id = ?').bind(retired),
+  ]);
+  const before = await byBody();
+  assert.equal(before['target-deleted'].target_id, null);
+  assert.deepEqual(await f.request('POST', `/api/deliveries/${ids['target-deleted'].id}/retry`), {
+    status: 409, payload: { detail: 'target_unavailable' },
+  });
+
+  const path = '/api/deliveries/retry';
+  const missing = randomUUID();
+  const selection = { delivery_ids: [ids.second.id, ids.pending.id, missing, ids.first.id,
+    ids['target-deleted'].id, ids.second.id, ids['already-sent'].id] };
+  assert.equal((await f.unauthorized('POST', path)).status, 401);
+  for (const delivery_ids of [[], Array(101).fill(missing)]) {
+    const invalid = await f.request('POST', path, { delivery_ids });
+    assert.equal(invalid.status, 422);
+    assert.equal(invalid.payload.detail, 'validation_error');
+  }
+  const maximum = Array.from({ length: 100 }, () => randomUUID());
+  assert.deepEqual(await f.request('POST', path, { delivery_ids: maximum }), {
+    status: 200,
+    payload: { results: maximum.map((delivery_id) => ({ delivery_id, status: 'skipped', reason: 'delivery_not_found' })) },
+  });
+  const submitted = await Promise.all([f.request('POST', path, selection), f.request('POST', path, selection)]);
+  assert.deepEqual(submitted.map(({ status }) => status), [200, 200]);
+  const skipped = (delivery_id, reason) => ({ delivery_id, status: 'skipped', reason });
+  const expected = (eligible) => [
+    eligible(ids.second.id),
+    skipped(ids.pending.id, 'only_failed_deliveries_can_retry'),
+    skipped(missing, 'delivery_not_found'),
+    eligible(ids.first.id),
+    skipped(ids['target-deleted'].id, 'target_unavailable'),
+    skipped(ids['already-sent'].id, 'only_failed_deliveries_can_retry'),
+  ];
+  submitted.sort((a, b) => a.payload.results[0].status.localeCompare(b.payload.results[0].status));
+  assert.deepEqual(submitted, [
+    { status: 200, payload: { results: expected((delivery_id) => ({ delivery_id, status: 'requeued' })) } },
+    { status: 200, payload: { results: expected((id) => skipped(id, 'only_failed_deliveries_can_retry')) } },
+  ]);
+  assert.equal(f.providerCalls.length, 0);
+  const queued = await byBody();
+  for (const body of ['first', 'second']) {
+    assert.deepEqual(queued[body], { ...before[body], status: 'pending', cycle_attempts: 0,
+      available_at: f.now, completed_at: null });
+  }
+  for (const body of ['unchosen', 'already-sent', 'pending', 'target-deleted']) {
+    assert.deepEqual(queued[body], before[body]);
+  }
+
+  assert.equal((await f.scheduled()).outcome, 'ok');
+  assert.deepEqual(f.providerCalls.sort(), ['first', 'second']);
+  assert.deepEqual(await f.request('POST', '/api/cleanup'), { status: 200, payload: { deleted: 0 } });
+  const finished = await byBody();
+  assert.equal(finished.first.attempts, 6);
+  assert.equal(finished.first.status, 'sent');
+  assert.deepEqual(finished['target-deleted'], before['target-deleted']);
+});
+
+test('target deletion and batch retry serialize without orphaning an active delivery', { timeout }, async (t) => {
+  const f = await fixture(t);
+  const targetId = await target(f);
+  const targetPath = `/api/targets/${targetId}`;
+  await submit(f, 'racing delivery', [targetId]);
+  const [delivery] = await f.rows();
+  const activeBlocked = { status: 409, payload: { detail: 'target_has_unfinished_deliveries' } };
+
+  // Exercise the guard through the HTTP API even for an in-flight lease or a delayed retry.
+  for (const status of ['pending', 'sending', 'retry']) {
+    await f.db.prepare(`
+      UPDATE deliveries SET status = ?2,
+        lease_token = CASE WHEN ?2 = 'sending' THEN 'fixture-lease' END,
+        lease_expires_at = CASE WHEN ?2 = 'sending' THEN ?3 + 30 END
+      WHERE id = ?1
+    `).bind(delivery.id, status, f.now).run();
+    assert.deepEqual(await f.request('DELETE', targetPath), activeBlocked, status);
+  }
+  await f.db.prepare(`
+    UPDATE deliveries SET status = 'failed', attempts = 5, cycle_attempts = 5,
+      last_error = 'http_503', completed_at = ?2 WHERE id = ?1
+  `).bind(delivery.id, f.now - 1).run();
+  const [failed] = await f.rows();
+
+  const [removed, retried] = await Promise.all([
+    f.request('DELETE', targetPath),
+    f.request('POST', '/api/deliveries/retry', { delivery_ids: [delivery.id] }),
+  ]);
+  const [current] = await f.rows();
+  const targets = await f.request('GET', '/api/targets');
+  assert.equal(targets.status, 200);
+  if (removed.status === 204) {
+    assert.deepEqual(retried, { status: 200, payload: { results: [
+      { delivery_id: delivery.id, status: 'skipped', reason: 'target_unavailable' },
+    ] } });
+    assert.deepEqual(current, { ...failed, target_id: null });
+    assert.deepEqual(targets.payload.targets, []);
+  } else {
+    assert.deepEqual(removed, activeBlocked);
+    assert.deepEqual(retried, { status: 200, payload: { results: [
+      { delivery_id: delivery.id, status: 'requeued' },
+    ] } });
+    assert.deepEqual(current, { ...failed, status: 'pending', cycle_attempts: 0, available_at: f.now, completed_at: null });
+    assert.deepEqual(targets.payload.targets.map(({ id }) => id), [targetId]);
+  }
+  assert.deepEqual(f.providerCalls, []);
 });
 
 test('manual cleanup removes only fully successful messages older than retention', { timeout }, async (t) => {

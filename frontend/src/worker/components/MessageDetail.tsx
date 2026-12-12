@@ -9,6 +9,8 @@ import {
 } from "../../lib/presentation";
 import { Icon } from "../../components/Icon";
 import { Feedback } from "../../components/Feedback";
+import { retrySkipText } from "../hooks/useDeliveryRetry";
+import type { RetrySelection } from "../hooks/useMessages";
 
 interface MessageDetailProps {
   readonly id: string;
@@ -17,9 +19,14 @@ interface MessageDetailProps {
   readonly opened: boolean;
   /** Move focus to the title; false when the detail is only restored after navigation. */
   readonly autoFocus: boolean;
+  readonly deliveryFocus: { readonly deliveryId: string } | null;
   readonly onBack: () => void;
   readonly onReload: () => void;
   readonly retrying: string | null;
+  readonly retryBusy: boolean;
+  readonly retryBatchFull: boolean;
+  readonly selectedRetries: readonly RetrySelection[];
+  readonly onToggleRetry: (entry: RetrySelection) => void;
   readonly onRetry: (id: string) => void;
 }
 
@@ -29,16 +36,30 @@ export function MessageDetail({
   error,
   opened,
   autoFocus,
+  deliveryFocus,
   onBack,
   onReload,
   retrying,
+  retryBusy,
+  retryBatchFull,
+  selectedRetries,
+  onToggleRetry,
   onRetry,
 }: MessageDetailProps) {
   const title = useRef<HTMLHeadingElement>(null);
+  const handledDeliveryFocus = useRef<MessageDetailProps["deliveryFocus"]>(null);
   const ready = message !== undefined;
   useEffect(() => {
-    if (opened && autoFocus) title.current?.focus({ preventScroll: true });
-  }, [opened, autoFocus, id, ready]);
+    if (opened && autoFocus && !deliveryFocus) title.current?.focus({ preventScroll: true });
+  }, [opened, autoFocus, id, ready, deliveryFocus]);
+  useEffect(() => {
+    if (!deliveryFocus || handledDeliveryFocus.current === deliveryFocus || (!ready && !error)) return;
+    // Each activation has its own request so detail refreshes do not move focus.
+    handledDeliveryFocus.current = deliveryFocus;
+    const heading = document.getElementById(`delivery-${deliveryFocus.deliveryId}`) ?? title.current;
+    heading?.focus({ preventScroll: true });
+    heading?.scrollIntoView({ block: "center" });
+  }, [deliveryFocus, ready, error]);
   const back = (
     <button className="ghost back-to-list" onClick={onBack}>
       <Icon name="back" />
@@ -61,6 +82,7 @@ export function MessageDetail({
     );
   }
   const summary = deliverySummary(countDeliveries(message.deliveries));
+  const selectedIds = new Set(selectedRetries.map(({ id }) => id));
   return (
     <section className="message-detail" aria-label="Message detail">
       {back}
@@ -187,19 +209,36 @@ export function MessageDetail({
                   <code>{delivery.last_error}</code>
                 </p>
               )}
-              {delivery.status === "failed" && (
-                <button
-                  id={`retry-${delivery.id}`}
-                  className="secondary"
-                  disabled={retrying !== null}
-                  onClick={() => onRetry(delivery.id)}
-                >
-                  <Icon name="refresh" />
-                  {retrying === delivery.id
-                    ? "Queuing…"
-                    : "Retry failed delivery"}
-                </button>
-              )}
+              {delivery.status === "failed" && (delivery.target_id !== null ? (
+                <div className="delivery-actions">
+                  <button
+                    id={`retry-${delivery.id}`}
+                    className="secondary"
+                    disabled={retryBusy}
+                    onClick={() => onRetry(delivery.id)}
+                  >
+                    <Icon name="refresh" />
+                    {retrying === delivery.id ? "Queuing…" : "Retry failed delivery"}
+                  </button>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      aria-describedby={`delivery-${delivery.id}`}
+                      checked={selectedIds.has(delivery.id)}
+                      disabled={retryBusy || (retryBatchFull && !selectedIds.has(delivery.id))}
+                      onChange={() => onToggleRetry({
+                        id: delivery.id,
+                        messageId: message.id,
+                        messageTitle: message.title || "Untitled message",
+                        targetName: delivery.target_name,
+                      })}
+                    />
+                    Select for batch retry
+                  </label>
+                </div>
+              ) : (
+                <p className="small muted">{retrySkipText.target_unavailable}</p>
+              ))}
             </article>
           ))}
         </div>
@@ -210,7 +249,7 @@ export function MessageDetail({
       </details>
       <p className="small muted detail-note">
         Received confirms durable storage, not delivery. Only final failed
-        deliveries can be retried manually.
+        deliveries with a saved target can be retried manually.
       </p>
     </section>
   );

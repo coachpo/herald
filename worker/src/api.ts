@@ -4,7 +4,7 @@ import type { DeliveryStore } from "./delivery-store.ts";
 import { ApiError } from "./errors.ts";
 import type { MessageHistory } from "./message-history.ts";
 import { cursorAlphabet, cursorMaxLength, decodeCursor, historyPageSize, previewLength } from "./message-page.ts";
-import { messageSchema, routingSchema, targetEnabledSchema, targetSchema, targetViewSchema, type MessageInput } from "./models.ts";
+import { messageSchema, routingSchema, targetEnabledSchema, targetSchema, targetUpdateSchema, targetViewSchema, type MessageInput } from "./models.ts";
 import { requireToken } from "./security.ts";
 import type { Store } from "./store.ts";
 
@@ -161,6 +161,20 @@ const deliveryViewSchema = z.object({
   updated_at: z.iso.datetime(),
   completed_at: z.iso.datetime().nullable(),
   last_error: z.string().nullable(),
+});
+const retryManySchema = z.strictObject({
+  delivery_ids: z.array(z.string().min(1)).min(1).max(100)
+    .describe("Explicit delivery IDs. Duplicates are ignored, keeping first occurrence order."),
+});
+const retryManyResult = z.object({
+  results: z.array(z.discriminatedUnion("status", [
+    z.object({ delivery_id: z.string(), status: z.literal("requeued") }),
+    z.object({
+      delivery_id: z.string(),
+      status: z.literal("skipped"),
+      reason: z.enum(["delivery_not_found", "only_failed_deliveries_can_retry", "target_unavailable"]),
+    }),
+  ])),
 });
 const ingestPath = "/api/ingest";
 const messages = "/api/messages";
@@ -340,12 +354,12 @@ const routes: Route[] = [
       return Response.json(await store.createTarget(data), { status: 201 });
     },
   }),
-  bodyRoute(targetSchema, {
+  bodyRoute(targetUpdateSchema, {
     method: "PUT", path: oneTarget, scope: "admin", summary: "Replace a forwarding target",
     responses: {
       200: { description: "Redacted target", schema: targetViewSchema },
       404: errorResult("Target not found"),
-      409: errorResult("Target changed during update, or its kind cannot change with unfinished deliveries"),
+      409: errorResult("Target revision has changed, or its kind cannot change with unfinished deliveries"),
       ...writeErrors,
     },
     async handle(data, store, targetId) {
@@ -357,12 +371,12 @@ const routes: Route[] = [
     responses: {
       204: { description: "Target availability set; already accepted deliveries are unchanged" },
       404: errorResult("Target not found"),
-      409: errorResult("Target configuration changed during enablement"),
+      409: errorResult("Target revision has changed"),
       ...writeErrors,
       422: errorResult("Validation failed, or the stored destination could not be validated for enablement"),
     },
-    async handle({ enabled }, store, targetId) {
-      await store.setTargetEnabled(targetId, enabled);
+    async handle({ enabled, revision }, store, targetId) {
+      await store.setTargetEnabled(targetId, enabled, revision);
       return new Response(null, { status: 204 });
     },
   }),
@@ -371,7 +385,7 @@ const routes: Route[] = [
     responses: {
       204: { description: "Target deleted" },
       404: errorResult("Target not found"),
-      409: errorResult("Target is referenced by a rule or unfinished delivery"),
+      409: errorResult("Target is referenced by a rule or has a pending, sending, or retrying delivery"),
     },
     async handle(_request, { store }, targetId) {
       await store.deleteTarget(targetId);
@@ -383,10 +397,22 @@ const routes: Route[] = [
     responses: {
       200: { description: "Delivery made pending; total attempts retained", schema: deliveryViewSchema },
       404: errorResult("Delivery not found"),
-      409: errorResult("Only failed deliveries may be retried"),
+      409: errorResult("Delivery is not failed, or its target no longer exists"),
     },
     async handle(_request, { deliveries, clock }, id) {
       return Response.json(await deliveries.retry(id, await clock?.()));
+    },
+  },
+  {
+    method: "POST", path: "/api/deliveries/retry", scope: "admin", summary: "Reopen selected failed deliveries",
+    requestSchema: retryManySchema,
+    responses: {
+      200: { description: "Result per distinct delivery ID; requeued jobs are not sent yet", schema: retryManyResult },
+      ...writeErrors,
+    },
+    async handle(request, { deliveries, clock }) {
+      const { delivery_ids } = await jsonBody(request, retryManySchema, false);
+      return Response.json(await deliveries.retryMany(delivery_ids, await clock?.()));
     },
   },
   {
@@ -482,7 +508,7 @@ export function buildOpenApi(version: string) {
       500: errorResult("Unexpected server error"),
       ...(route.scope ? {
         401: errorResult("Bearer token is missing or invalid for this operation"),
-        503: errorResult("Storage is unavailable"),
+        503: errorResult("Required service is unavailable, including invalid Worker token configuration (auth_not_configured)"),
       } : {}),
       ...route.responses,
     };

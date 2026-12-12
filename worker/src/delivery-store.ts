@@ -55,6 +55,13 @@ export type DeliveryView = Omit<DeliveryRow, "available_at" | "created_at" | "up
   completed_at: string | null;
 };
 export type DeliveryHealth = { now: number; last_success_at: number | null; due_count: number };
+type RetrySkipReason = "delivery_not_found" | "only_failed_deliveries_can_retry" | "target_unavailable";
+type RetryResult = { delivery_id: string } & (
+  { status: "requeued" } | { status: "skipped"; reason: RetrySkipReason }
+);
+type RetryOutcome = { id: string } & (
+  { delivery: DeliveryRow; reason?: never } | { delivery?: never; reason: RetrySkipReason }
+);
 export const deliveryViewColumns = `id, message_id, target_id, target_name, kind, status, attempts, cycle_attempts,
                                      last_error, available_at, created_at, updated_at, completed_at`;
 
@@ -181,21 +188,48 @@ export class DeliveryStore {
     return health;
   }
 
-  async retry(id: string, now?: number): Promise<DeliveryView> {
+  private async requeueFailed(ids: string[], now?: number): Promise<RetryOutcome[]> {
+    const uniqueIds = [...new Set(ids)];
+    const selected = "id IN (SELECT value FROM json_each(?1))";
+    const selection = JSON.stringify(uniqueIds);
     const stamp = clock(2);
-    const [updated, current] = await d1(() => this.db.batch<DeliveryRow | { id: string }>([
+    // The target FK becomes null when a target is removed. Keep that failure in
+    // history and resolve skips in the same transaction as the queue change.
+    const [updated, current] = await d1(() => this.db.batch<DeliveryRow | Pick<DeliveryRow, "id" | "status">>([
       this.db.prepare(`
         UPDATE deliveries
         SET status = 'pending', cycle_attempts = 0, available_at = ${stamp},
             completed_at = NULL, updated_at = ${stamp}
-        WHERE id = ?1 AND status = 'failed'
+        WHERE ${selected} AND status = 'failed' AND target_id IS NOT NULL
         RETURNING ${deliveryViewColumns}
-      `).bind(id, now ?? null),
-      this.db.prepare("SELECT id FROM deliveries WHERE id = ?").bind(id),
+      `).bind(selection, now ?? null),
+      this.db.prepare(`SELECT id, status FROM deliveries WHERE ${selected}`).bind(selection),
     ]));
-    if (updated.results.length) return deliveryView(updated.results[0] as DeliveryRow);
-    if (current.results.length) throw new ApiError("only_failed_deliveries_can_retry", 409);
-    throw new ApiError("delivery_not_found", 404);
+    const requeued = new Map((updated.results as DeliveryRow[]).map((row) => [row.id, row]));
+    const status = new Map(current.results.map((row) => [row.id, row.status]));
+    return uniqueIds.map((id) => {
+      const delivery = requeued.get(id);
+      if (delivery) return { id, delivery };
+      const state = status.get(id);
+      const reason = state === undefined ? "delivery_not_found" :
+        state === "failed" ? "target_unavailable" : "only_failed_deliveries_can_retry";
+      return { id, reason };
+    });
+  }
+
+  async retry(id: string, now?: number): Promise<DeliveryView> {
+    const [outcome] = await this.requeueFailed([id], now);
+    if (outcome.delivery) return deliveryView(outcome.delivery);
+    throw new ApiError(outcome.reason, outcome.reason === "delivery_not_found" ? 404 : 409);
+  }
+
+  async retryMany(ids: string[], now?: number): Promise<{ results: RetryResult[] }> {
+    const outcomes = await this.requeueFailed(ids, now);
+    return {
+      results: outcomes.map(({ id, reason }) => reason === undefined
+        ? { delivery_id: id, status: "requeued" }
+        : { delivery_id: id, status: "skipped", reason }),
+    };
   }
 
   async cleanup(retentionDays: number, now?: number): Promise<number> {

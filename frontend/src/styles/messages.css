@@ -39,6 +39,26 @@
   font-size: 12px;
   padding: 6px 8px;
 }
+.retry-selection {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 12px;
+  margin-bottom: 16px;
+  background: var(--raised);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.retry-selection-count {
+  display: grid;
+  flex: 1 1 175px;
+  font-size: 13px;
+}
+.retry-outcome ul {
+  padding-inline-start: 20px;
+  margin: 4px 0 0;
+}
 /* After the 48px canvas gutters: 39% list + 61% detail = the full sheet.
    A single-pane layout takes over before either pane loses its useful measure. */
 .inbox-layout {
@@ -200,6 +220,15 @@
 }
 .delivery button {
   justify-self: start;
+  font-size: 12px;
+}
+.delivery-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 16px;
+}
+.delivery-actions .checkbox-row {
   font-size: 12px;
 }
 /* Focus lands here after a retry; show it only for keyboard navigation. */

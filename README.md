@@ -4,7 +4,7 @@ English | [简体中文](README_CN.md)
 
 Herald is a single-user notification inbox and durable forwarding service. A Cloudflare Worker serves the React dashboard and HTTP API from one origin, stores messages in D1, and forwards them to Bark, ntfy, or Gotify on a scheduled scan.
 
-A receipt succeeds only after the message, its routing decision, and all selected deliveries are committed. The dashboard shows delivery outcomes and can retry a terminal failure. Delivery is **at least once**: a provider may accept a request before Herald records the result.
+A receipt succeeds only after the message, its routing decision, and all selected deliveries are committed. The dashboard shows delivery outcomes and can requeue failed deliveries individually or as a batch. Delivery is **at least once**: a provider may accept a request before Herald records the result.
 
 In **Messages**, select **Failed deliveries** to find terminal failures across all receipt history without paging through unrelated messages.
 

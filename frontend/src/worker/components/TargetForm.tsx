@@ -5,8 +5,9 @@ import {
   type RoutingImpact,
   type TargetAvailability,
 } from "../lib/targetAvailability";
-import type { TargetInput } from "../../lib/types";
+import type { SupportedKind, TargetInput } from "../../lib/types";
 import { Feedback } from "../../components/Feedback";
+import type { TargetEditConflict } from "../hooks/useTargets";
 import { RoutingImpactDetails } from "./RoutingImpactDetails";
 
 const serverHelp = {
@@ -14,11 +15,29 @@ const serverHelp = {
   ntfy: "The ntfy server root, such as https://ntfy.sh, not a topic URL.",
   gotify: "Your Gotify server address, without /message.",
 };
+const credentialField = { bark: "device_key", ntfy: "access_token", gotify: "app_token" };
+
+function publishAddress(kind: SupportedKind, value: TargetInput["config"][string] | undefined): string | null {
+  if (typeof value !== "string") return null;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    if (kind !== "ntfy") {
+      url.pathname = `${url.pathname.replace(/\/+$/, "")}/${kind === "bark" ? "push" : "message"}`;
+    }
+    return url.href;
+  } catch {
+    return null;
+  }
+}
 
 export interface TargetFormProps {
   readonly target: EditableTarget | null;
   readonly busy: boolean;
   readonly error: string;
+  readonly conflict: TargetEditConflict | undefined;
+  readonly onRefreshConflict: () => void;
+  readonly onAcceptLatestRevision: () => void;
   /** What saving this availability would break in the saved routing. */
   readonly impact: (next: TargetAvailability) => RoutingImpact | null;
   /** `cleared` names saved secrets to remove; other blank secrets keep their saved values. */
@@ -30,6 +49,9 @@ export function TargetForm({
   target,
   busy,
   error,
+  conflict,
+  onRefreshConflict,
+  onAcceptLatestRevision,
   impact: impactOf,
   onSubmit,
   onCancel,
@@ -55,15 +77,26 @@ export function TargetForm({
   // Blank secrets mean "keep"; the optional ntfy token needs an explicit removal.
   const [clearAccessToken, setClearAccessToken] = useState(false);
   const impact = impactOf({ enabled: draft.enabled, is_default: draft.is_default });
+  const address = publishAddress(draft.kind, String(draft.config.server_base_url ?? "").trim().replace(/\/+$/, ""));
+  const addressChanged = Boolean(target && address && address !== publishAddress(target.kind, target.config.server_base_url));
+  const review = conflict?.latest;
+  const nameInput = useRef<HTMLInputElement>(null);
   const errorRegion = useRef<HTMLDivElement>(null);
   // The submit button sits below a scrolled form; bring a new save error into view.
   useEffect(() => {
-    if (error) errorRegion.current?.scrollIntoView({ block: "nearest" });
-  }, [error]);
+    if (error || conflict) errorRegion.current?.scrollIntoView({ block: "nearest" });
+  }, [error, conflict]);
   const field = (name: string, value: string | number | boolean) => {
+    const changedAddress = name === "server_base_url" && address !==
+      publishAddress(draft.kind, String(value).trim().replace(/\/+$/, ""));
+    if (changedAddress) setClearAccessToken(false);
     setDraft((previous) => ({
       ...previous,
-      config: { ...previous.config, [name]: value },
+      config: {
+        ...previous.config,
+        ...(changedAddress ? { [credentialField[previous.kind]]: "" } : {}),
+        [name]: value,
+      },
     }));
   };
   const textField = (
@@ -79,8 +112,11 @@ export function TargetForm({
       disabled?: boolean;
     } = {},
   ) => {
-    const help = options.help ??
-      (options.secret && target ? "Leave blank to keep the stored credential." : undefined);
+    const help = options.help ?? (options.secret && target
+      ? addressChanged
+        ? "Enter the credential for the new server address."
+        : "Leave blank to keep the stored credential."
+      : undefined);
     // Keep help text out of the accessible name; it is the field's description.
     return (
       <div className="field">
@@ -91,7 +127,7 @@ export function TargetForm({
           autoComplete={options.secret ? "new-password" : "off"}
           value={String(draft.config[name] ?? "")}
           onChange={(event) => field(name, event.target.value)}
-          required={options.required && !(options.secret && target)}
+          required={options.required}
           placeholder={options.placeholder}
           pattern={options.pattern}
           disabled={options.disabled}
@@ -119,9 +155,56 @@ export function TargetForm({
         Credentials are encrypted on your server and are never returned to this
         dashboard.
       </p>
-      {error && (
+      {(error || conflict) && (
         <div ref={errorRegion} className="form-error">
-          <Feedback tone="error">{error}</Feedback>
+          {error && <Feedback tone="error">{error}</Feedback>}
+          {conflict && (
+            <Feedback tone="error">
+              <div className="stack">
+                <strong>This target changed after you opened the editor.</strong>
+                {review === undefined ? (
+                  <>
+                    <p>Couldn’t load the saved settings. Refresh them to compare with your draft.</p>
+                    <button type="button" className="button secondary" onClick={onRefreshConflict} disabled={busy}>
+                      Refresh saved settings
+                    </button>
+                  </>
+                ) : review === null ? (
+                  <p>This target was deleted or is no longer editable. Your draft cannot be saved.</p>
+                ) : (
+                  <>
+                    <p>Current saved settings:</p>
+                    <ul>
+                      <li>Target name: {review.name}</li>
+                      <li>Provider: {review.kind}</li>
+                      <li>Server URL: <span className="identifier">{String(review.config.server_base_url)}</span></li>
+                      {review.kind === "ntfy" && <li>Topic: {String(review.config.topic)}</li>}
+                      <li>{review.enabled ? "Enabled" : "Disabled"} for new messages</li>
+                      <li>{review.is_default ? "Fallback default target" : "Not a fallback default target"}</li>
+                    </ul>
+                    {review.kind === draft.kind ? (
+                      <>
+                        <p>Compare these settings with your draft before continuing. Using the latest revision keeps your draft; saving it will replace the saved settings.</p>
+                        <button
+                          type="button"
+                          className="button secondary"
+                          disabled={busy}
+                          onClick={() => {
+                            onAcceptLatestRevision();
+                            nameInput.current?.focus();
+                          }}
+                        >
+                          Use latest revision
+                        </button>
+                      </>
+                    ) : (
+                      <p>The provider changed. Close this editor and reopen the saved target to edit the new provider.</p>
+                    )}
+                  </>
+                )}
+              </div>
+            </Feedback>
+          )}
         </div>
       )}
       <fieldset className="form-section" disabled={busy}>
@@ -131,6 +214,7 @@ export function TargetForm({
             Target name
             <input
               id={`${id}-name`}
+              ref={nameInput}
               value={draft.name}
               onChange={(event) =>
                 setDraft((previous) => ({
@@ -179,7 +263,7 @@ export function TargetForm({
         })}
         {draft.kind === "bark" &&
           textField("device_key", "Device key", {
-            required: true,
+            required: !target || addressChanged,
             secret: true,
           })}
         {draft.kind === "ntfy" && (
@@ -192,8 +276,15 @@ export function TargetForm({
             })}
             {textField("access_token", "Access token (optional)", {
               secret: true,
+              required: addressChanged && !clearAccessToken,
               disabled: clearAccessToken,
-              help: clearAccessToken ? "Saving removes the stored access token." : undefined,
+              help: clearAccessToken
+                ? addressChanged
+                  ? "The new server address will be used without an access token."
+                  : "Saving removes the stored access token."
+                : addressChanged
+                  ? "Enter the token for the new server address or choose to use it without a token."
+                  : undefined,
             })}
             {target && (
               <label className="checkbox-row">
@@ -202,14 +293,14 @@ export function TargetForm({
                   checked={clearAccessToken}
                   onChange={(event) => setClearAccessToken(event.target.checked)}
                 />
-                Remove the saved access token
+                {addressChanged ? "Use the new address without a token" : "Remove the saved access token"}
               </label>
             )}
           </>
         )}
         {draft.kind === "gotify" &&
           textField("app_token", "Application token", {
-            required: true,
+            required: !target || addressChanged,
             secret: true,
           })}
       </fieldset>
@@ -262,7 +353,7 @@ export function TargetForm({
         >
           Cancel
         </button>
-        <button type="submit" className="button" disabled={busy}>
+        <button type="submit" className="button" disabled={busy || Boolean(conflict)}>
           {busy ? "Saving…" : target ? "Save target" : "Create target"}
         </button>
       </div>

@@ -10,6 +10,9 @@ import {
 import type { Config, Target, TargetInput } from "../../lib/types";
 
 export type TargetNotice = { readonly tone: "success" | "warning"; readonly text: string };
+export type TargetEditConflict = { readonly latest: EditableTarget | null | undefined };
+
+type TargetEditor = { target: EditableTarget | null; conflict?: TargetEditConflict };
 
 interface UseTargetsOptions {
   readonly token: string;
@@ -17,14 +20,19 @@ interface UseTargetsOptions {
   readonly report: (error: unknown) => void;
 }
 
-// The Worker keeps a saved secret that an update omits; an empty optional token removes it.
+// Blank inputs do not supply a credential unless the operator chooses no token.
 function targetPayload(input: TargetInput, cleared: readonly string[]): TargetInput {
   const config: Config = { ...input.config };
   for (const key of ["device_key", "access_token", "app_token"]) {
+    const value = config[key];
     if (cleared.includes(key)) config[key] = "";
-    else if (config[key] === "") delete config[key];
+    else if (typeof value === "string" && !value.trim()) delete config[key];
   }
   return { ...input, config };
+}
+
+function targetChanged(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 409 && error.message === "target_changed";
 }
 
 function routingNotice(done: string, impact: RoutingImpact | null): TargetNotice {
@@ -49,7 +57,7 @@ function routingNotice(done: string, impact: RoutingImpact | null): TargetNotice
 }
 
 export function useTargets({ token, reload, report }: UseTargetsOptions) {
-  const [editor, setEditor] = useState<{ target: EditableTarget | null } | null>(null);
+  const [editor, setEditor] = useState<TargetEditor | null>(null);
   const [deleting, setDeleting] = useState<Target | null>(null);
   const [disabling, setDisabling] = useState<EditableTarget | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -133,27 +141,58 @@ export function useTargets({ token, reload, report }: UseTargetsOptions) {
     }
   }, [reload, report]);
   const closeEditor = () => {
-    if (busy === "save") return;
+    if (busy === "save" || busy === "review") return;
     setEditor(null);
     setFormError("");
   };
 
+  const reviewSavedSettings = async (target: EditableTarget) => {
+    let latest: TargetEditConflict["latest"];
+    try {
+      const saved = await reload();
+      if (saved) {
+        const found = saved.find(({ id }) => id === target.id);
+        latest = found && isEditableTarget(found) ? found : null;
+      }
+    } catch (error) {
+      report(error);
+    }
+    setEditor({ target, conflict: { latest } });
+  };
+
+  const refreshEditorConflict = async () => {
+    if (busy || !editor?.target || !editor.conflict) return;
+    setBusy("review");
+    await reviewSavedSettings(editor.target);
+    setBusy(null);
+  };
+
+  const acceptLatestRevision = () => {
+    const latest = editor?.conflict?.latest;
+    if (busy || !latest || latest.kind !== editor.target?.kind) return;
+    // Keep the user's draft mounted; only the comparison baseline changes.
+    setEditor({ target: latest });
+  };
+
   const save = async (input: TargetInput, impact: RoutingImpact | null, cleared: readonly string[]) => {
-    if (busy || !editor || needsRefresh) return;
+    if (busy || !editor || editor.conflict || needsRefresh) return;
     setBusy("save");
     setFormError("");
+    const { target } = editor;
+    const payload = targetPayload(input, cleared);
     try {
       await api<Target>(
         token,
-        editor.target ? `/targets/${editor.target.id}` : "/targets",
+        target ? `/targets/${encodeURIComponent(target.id)}` : "/targets",
         {
-          method: editor.target ? "PUT" : "POST",
-          body: JSON.stringify(targetPayload(input, cleared)),
+          method: target ? "PUT" : "POST",
+          body: JSON.stringify(target ? { ...payload, revision: target.revision } : payload),
         },
       );
     } catch (error) {
       report(error);
-      setFormError(targetWriteError(error));
+      if (target && targetChanged(error)) await reviewSavedSettings(target);
+      else setFormError(targetWriteError(error));
       setBusy(null);
       return;
     }
@@ -173,10 +212,23 @@ export function useTargets({ token, reload, report }: UseTargetsOptions) {
     try {
       await api<void>(token, `/targets/${encodeURIComponent(target.id)}`, {
         method: "PATCH",
-        body: JSON.stringify({ enabled: !target.enabled }),
+        body: JSON.stringify({ enabled: !target.enabled, revision: target.revision }),
       });
     } catch (error) {
       report(error);
+      if (targetChanged(error)) {
+        setDisabling(null);
+        try {
+          await reload();
+          setListError("This target changed before its availability was saved. Review the current target before trying again.");
+        } catch (refreshError) {
+          report(refreshError);
+          setNeedsRefresh(true);
+          setListError("This target changed before its availability was saved. Refresh the list and review the current target before trying again.");
+        }
+        setBusy(null);
+        return;
+      }
       const message = !target.enabled && error instanceof ApiError && error.status === 422 && error.message === "validation_error"
         ? `Couldn’t enable this target. ${targetValidationText(error) ?? "Check its server URL and DNS, or edit the target settings before enabling."}`
         : targetWriteError(error);
@@ -250,14 +302,14 @@ export function useTargets({ token, reload, report }: UseTargetsOptions) {
         error instanceof ApiError && error.message === "target_referenced_by_routing"
           ? "Remove this target from every routing rule, including disabled rules, and save the rules before deleting it."
           : error instanceof ApiError && error.message === "target_has_unfinished_deliveries"
-            ? "This target still has unfinished deliveries (queued, sending, retrying, or failed), so it can’t be deleted. Failed deliveries stay until a manual retry succeeds."
+            ? "This target still has queued, sending, or retrying deliveries, so it can’t be deleted until they finish."
             : errorText(error),
       );
       setBusy(null);
       return;
     }
     setDeleting(null);
-    setNotice({ tone: "success", text: "Target deleted. Successful delivery history is kept." });
+    setNotice({ tone: "success", text: "Target deleted. Delivery history is kept; failed deliveries can no longer be retried." });
     await refreshAfterMutation();
     setBusy(null);
   };
@@ -278,6 +330,8 @@ export function useTargets({ token, reload, report }: UseTargetsOptions) {
     create,
     edit,
     closeEditor,
+    refreshEditorConflict,
+    acceptLatestRevision,
     save,
     toggle,
     confirmDisable,

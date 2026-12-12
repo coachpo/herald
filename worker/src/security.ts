@@ -6,9 +6,10 @@ const textEncoder = new TextEncoder();
 const nonceBytes = 12;
 
 export async function requireToken(request: Request, expected: string | undefined): Promise<void> {
+  if (!expected) throw new ApiError("auth_not_configured", 503);
   const authorization = request.headers.get("authorization") ?? "";
   const separator = authorization.indexOf(" ");
-  if (!expected || separator < 0 || authorization.slice(0, separator).toLowerCase() !== "bearer") {
+  if (separator < 0 || authorization.slice(0, separator).toLowerCase() !== "bearer") {
     throw new ApiError("invalid_token", 401);
   }
   const [actualDigest, expectedDigest] = await Promise.all([

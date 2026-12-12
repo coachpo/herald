@@ -24,6 +24,8 @@ Pass local test values as environment variables to the dev process, or use a pri
 
 Keep real credentials out of Git and logs. A hosted database restore does not restore Worker secret bindings; retain the corresponding encryption key separately in protected storage.
 
+For `503 auth_not_configured`, check both Worker token bindings before replacing credentials on the client. The public scheduler health check does not verify bearer authentication.
+
 ## Routing configuration
 
 Edit rules in Targets or through the revisioned [management API](04_api_spec.md#routing-configuration). On `409 routing_changed`, reload and reconcile before saving. Remove references from every rule, including disabled ones, before deleting a target. Inspect accepted work before editing destination settings: retries preserve the selected target, but each claim reads that target's current configuration.
@@ -43,7 +45,7 @@ The dashboard reads `/health` without credentials. **Connection** shows the sche
 
 A result-write failure stops further claims in that scan. Outstanding leases can be recovered after expiry; an unknown commit result is resolved from the durable state, not assumed to be a rollback. A provider might accept an attempt before its result is recorded. Keep a stable idempotency key when retrying a receipt; provider effects may still repeat.
 
-Cleanup is manual and only removes messages whose deliveries are all `sent` and past the retention threshold. Resolve delivery failures without deleting unfinished work. The current policy is defined in [delivery-policy.ts](../worker/src/delivery-policy.ts).
+Fix a target before manually requeuing its failed deliveries, singly or in a [batch](04_api_spec.md#manual-retry). To retire a target, disable it for new receipts and remove all rule references. Deletion requires that no deliveries be queued, sending, or waiting to retry; terminal failures remain visible but cannot be requeued after deletion. Cleanup is manual and only removes messages whose deliveries are all `sent` and past the retention threshold. The current policy is defined in [delivery-policy.ts](../worker/src/delivery-policy.ts).
 
 ## Backup and restore
 

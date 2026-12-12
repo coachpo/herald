@@ -38,10 +38,14 @@ export const targetSchema = z.strictObject({
     error: ({ input }) => input === "mqtt" ? "unsupported_target" : undefined,
   }),
 }).describe("A Bark, ntfy, or Gotify target using a public domain on HTTP:80 or HTTPS:443.");
-export const targetEnabledSchema = z.strictObject({ enabled: z.boolean() });
+const targetRevision = z.int().nonnegative().describe("The target revision, starting at zero; send the revision you read when editing or changing availability.");
+export const targetUpdateSchema = targetSchema.extend({ revision: targetRevision })
+  .describe("Replace a target at the supplied revision. A different publish address requires an explicit provider credential, or an empty access_token for ntfy without authentication.");
+export const targetEnabledSchema = z.strictObject({ enabled: z.boolean(), revision: targetRevision });
 export const targetViewSchema = z.object({
   ...targetFields,
   id: z.string(),
+  revision: targetRevision,
   kind: z.enum([...supportedKinds, "mqtt"]),
   delivery_error: z.literal("unsupported_target").optional(),
 });
@@ -84,3 +88,4 @@ export type MessageInput = z.output<typeof messageSchema>;
 export type RoutingCondition = z.output<typeof conditionSchema>;
 export type RoutingInput = z.output<typeof routingSchema>;
 export type TargetInput = z.output<typeof targetSchema>;
+export type TargetUpdate = z.output<typeof targetUpdateSchema>;
